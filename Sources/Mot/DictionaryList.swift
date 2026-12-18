@@ -30,10 +30,18 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// A column's name, half a point higher than the system writes it: the header's middle is that of all its height,
+    /// the line under it included, and the name is read against the band over the line.
+    private final class HeaderCell: NSTableHeaderCell {
+        override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+            super.drawInterior(withFrame: cellFrame.offsetBy(dx: 0, dy: controlView.isFlipped ? -0.5 : 0.5), in: controlView)
+        }
+    }
+
     private func column(_ id: String, _ title: String, width: CGFloat, range: ClosedRange<CGFloat>? = nil,
                         resizing: NSTableColumn.ResizingOptions = []) {
         let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
-        c.title = title
+        c.headerCell = HeaderCell(textCell: title)
         c.width = width
         c.minWidth = range?.lowerBound ?? width
         c.maxWidth = range?.upperBound ?? width
@@ -63,6 +71,10 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 8
+        scroll.layer?.maskedCorners = scroll.isFlipped ? [.layerMinXMinYCorner, .layerMaxXMinYCorner] : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        scroll.layer?.masksToBounds = true
         addSubview(scroll)
 
         buttons.segmentCount = 2
@@ -90,7 +102,10 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            scroll.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            // (Under the card's upper line, no lower: the columns' names are in the middle of the band over their own
+            // line — 2 pt low, with 4 pt left over them. The header is white to its corners, the card round: `build`
+            // rounds the list's own upper corners inside the card's.)
+            scroll.topAnchor.constraint(equalTo: topAnchor, constant: 1),
             heightConstraint,
             buttons.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
@@ -102,13 +117,25 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
     private var heightConstraint: NSLayoutConstraint!
 
-    /// As tall as its rows, up to nine of them; more scroll.
+    /// The rows it shows at once, at most (fewer where the screen has no room for the window they make); more scroll.
+    private(set) var most = DictionaryListView.mostRows
+    static let mostRows = 9
+    private var rowPitch: CGFloat { Self.rowHeight + table.intercellSpacing.height }
+
+    /// - Parameter room: how much taller the window may become; negative: how much too tall it is.
+    func fit(room: CGFloat) {
+        let rows = min(max(records.count, 2), most) + Int((room / rowPitch).rounded(.down))
+        most = min(max(rows, 3), Self.mostRows)
+        fit()
+    }
+
+    /// As tall as its rows, up to `most` of them.
     private func fit() {
         let header = table.headerView?.frame.height ?? 0
         // (The inset style leaves a little room above the first row and as much below the last: all of it shown, the
         // list does not scroll, nor flash its scroller, for a few points.)
         let pad = records.isEmpty ? 0 : max(0, table.rect(ofRow: 0).minY)
-        let wanted = header + 2 * pad + CGFloat(min(max(records.count, 2), 9)) * (Self.rowHeight + table.intercellSpacing.height)
+        let wanted = header + 2 * pad + CGFloat(min(max(records.count, 2), most)) * rowPitch
         guard abs(heightConstraint.constant - wanted) >= 1 else { return }
         heightConstraint.constant = wanted
         onResize?()

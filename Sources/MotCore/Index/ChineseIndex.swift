@@ -10,7 +10,9 @@ public enum ChineseIndexBuilder {
     /// 8: an entry whose key comes after an expression's that leads to it is read (religion after "get religion": 宗教
     /// found no religion; 73 of the Oxford Advanced Learner's, university, system, debt among them); words of other
     /// lengths listed before a longer one are one term too ("公交车、的士、救护车专用车道": C07) — made again.
-    public static let version = "8"
+    /// 9: a word's line is its own entry's where another is spelt as it is but for its capitals ("China" said 瓷料,
+    /// china's — whichever of the two the dictionary lists first; "Polish" 擦光剂, "March" 齐步走) — made again.
+    public static let version = "9"
 
     /// What an index was made from: made again when the dictionary's file or its own index is another. Which making
     /// of the dictionary's index it was says so where that is recorded (`build`): the dictionary imported again —
@@ -63,6 +65,7 @@ public enum ChineseIndexBuilder {
             // "get religion" to religion's —, which the word's own key reads whole. Religion, after it, was not read at
             // all: 宗教 found no religion.)
             if !articles.isEmpty, articles.allSatisfy({ $0.anchor == nil }) { links.formUnion(own) }
+            let spelt = Set(articles.filter { $0.anchor == nil }.map(\.headword))
             for a in articles {
                 guard seen.insert("\(a.entry.offset)#\(a.anchor ?? "")").inserted else { continue }
                 // An entry is listed under its own headword; an expression explained inside another word's entry,
@@ -76,8 +79,10 @@ public enum ChineseIndexBuilder {
                 // (Not under an expression's key that leads to the entry of one of its words, where it is explained:
                 // "Pomme d'Adam" is no apple. "garden cities" is garden city's. Nor under words apart that lead to the
                 // word their letters make: "go on" is not goon, a thug — B02.)
+                // Nor under a key that has an entry of its own, spelt as it is: this one is another word's, with other
+                // capitals (china's, read by "China").
                 for n in Set([name, key]) where !said.isEmpty && !ChineseGloss.hasHan(n)
-                    && !(n == key && LookupEngine.notOwnEntry(key, name)) {
+                    && !(n == key && LookupEngine.notOwnEntry(key, name)) && !(n == key && name != key && spelt.contains(key)) {
                     var have = lines[n, default: []]
                     for l in said where have.count < 3 && !have.contains(where: { $0.text == l.text }) { have.append(l) }
                     lines[n] = have

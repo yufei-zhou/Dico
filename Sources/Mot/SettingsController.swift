@@ -140,7 +140,7 @@ final class ShortcutField: NSButton {
     }
 
     private func refresh() {
-        title = recording ? "Press keys" : HotKey.display(spec)
+        setCentredTitle(recording ? "Press keys" : HotKey.display(spec))
         clear?.isHidden = recording || HotKey.display(spec) == "—"
     }
 }
@@ -267,9 +267,9 @@ final class TriggerField: NSButton {
     private func refresh() {
         if recording {
             let held = recorder.shown.symbols
-            title = held.isEmpty ? "Press keys" : held
+            setCentredTitle(held.isEmpty ? "Press keys" : held)
         } else {
-            title = keys.display.isEmpty ? "—" : keys.display
+            setCentredTitle(keys.display.isEmpty ? "—" : keys.display)
         }
         clear?.isHidden = recording || keys.display.isEmpty
     }
@@ -334,13 +334,14 @@ final class SettingsController: NSObject, NSWindowDelegate {
     var onImport: (([URL]) -> Void)?
     var onOpen: (() -> Void)?
     private let login = NSSwitch()
+    private let dock = NSSwitch()
     private let model = NSSegmentedControl()
     /// Whose models the row above the key offers: "GPT" or "Claude", as the stored key says.
     private let providerLabel = NSTextField(labelWithString: "GPT")
     private let keyField = NSSecureTextField()
     /// How much the key field held at its last change (a paste shows as a jump).
     private var keyLength = 0
-    private let popupSize = NSSegmentedControl(labels: PopupSize.allCases.map(\.name), trackingMode: .selectOne, target: nil, action: nil)
+    private let popupSize = NSSegmentedControl()
     private let size = NSSlider(value: 0, minValue: Double(ArticleView.scaleRange.lowerBound),
                                 maxValue: Double(ArticleView.scaleRange.upperBound), target: nil, action: nil)
     static let width: CGFloat = 580       // room for most dictionaries' whole names; longer ones scroll (`MarqueeLabel`)
@@ -425,12 +426,13 @@ final class SettingsController: NSObject, NSWindowDelegate {
             label.font = .systemFont(ofSize: 13)
             label.translatesAutoresizingMaskIntoConstraints = false
             v.addSubview(label)
-            // (On the baseline of what its control says — a button, a choice, a field: each in the row's middle, the two
-            // stood a point apart. A slider and a switch say nothing: there it is in the row's middle.)
-            let says = control is NSButton || control is NSSegmentedControl || control is NSTextField
+            // (Its capitals in the row's middle, where its control is — and what a button or a choice says, with them:
+            // `CapitalCentre`. A field's text stays where the system puts it, for the caret's sake: its label is on
+            // that baseline — as all were before macOS 27, the two stood a point apart otherwise.)
+            let says = control is NSTextField || !CapitalCentre.applies && (control is NSButton || control is NSSegmentedControl)
             c += [label.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: SettingsCard.inset),
                   says ? label.firstBaselineAnchor.constraint(equalTo: control.firstBaselineAnchor)
-                      : label.centerYAnchor.constraint(equalTo: v.centerYAnchor)]
+                      : label.firstBaselineAnchor.constraint(equalTo: v.centerYAnchor, constant: CapitalCentre.baseline(.systemFont(ofSize: 13)))]
         } else {
             c.append(control.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: SettingsCard.inset))
         }
@@ -476,6 +478,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
         size.controlSize = .small
         size.target = self
         size.action = #selector(sizeChanged)
+        popupSize.segmentCount = PopupSize.allCases.count
+        popupSize.trackingMode = .selectOne
+        for (i, size) in PopupSize.allCases.enumerated() { popupSize.setName(size.name, forSegment: i, pad: 8) }
         popupSize.target = self
         popupSize.action = #selector(popupSizeChanged)
         popupSize.selectedSegment = PopupSize.current.rawValue
@@ -483,6 +488,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
         login.controlSize = .small
         login.target = self
         login.action = #selector(loginChanged)
+        dock.controlSize = .small
+        dock.target = self
+        dock.action = #selector(dockChanged)
 
         refreshModels()
         model.target = self
@@ -505,9 +513,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
             SettingsCard([dictionaries]),
             SettingsCard([row("English lookup", triggerFields[0], width: Self.fieldWidth), row("French lookup", triggerFields[1], width: Self.fieldWidth),
                           row("Dictionary window", hotKeyField, width: Self.fieldWidth), row("Quick lookup", quickField, width: Self.fieldWidth),
-                          row("Font size", size, width: 160), row("Popup size", popupSize, width: 210)]),
+                          row("Font size", size, width: 160), row("Popup size", popupSize, width: CapitalCentre.applies ? nil : 210)]),
             SettingsCard([row("GPT", model, label: providerLabel), row("API key", keyField, width: Self.fieldWidth)]),
-            SettingsCard([row("Open at login", login)]),
+            SettingsCard([row("Open at login", login), row("Show in Dock", dock)]),
         ]
         let stack = NSStackView(views: cards)
         stack.orientation = .vertical
@@ -542,6 +550,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
     func show(takeFocus: Bool = true, atKey: Bool = false) {
         refreshTrigger()
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        dock.state = DockIcon.isShown ? .on : .off
         size.integerValue = ArticleView.storedScaleStep(.popup)
         refreshKeyField()
         // A key stored by an earlier version has no short form yet: it is read once, off the main thread (as a
@@ -555,6 +564,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
             }
         }
         dictionaries.reload()
+        // (On a small screen the last group would be behind the Dock: the list of dictionaries gives way, and scrolls.)
+        if let screen = panel.screen ?? NSScreen.main { dictionaries.fit(room: screen.visibleFrame.height - panel.frame.height) }
         if !panel.isVisible { panel.center() }
         // (A test instance never takes the keyboard, not even by ⌘, in its dictionary window.)
         // (In front whatever app is active: see `PanelController.show`.)
@@ -662,8 +673,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
         var out: [String: Any] = ["editing": keyField.currentEditor() != nil, "length": keyField.stringValue.count,
                                   "keysAt": panel.firstResponder.map { String(describing: type(of: $0)) } ?? "none",
                                   "placeholder": keyField.placeholderAttributedString?.string ?? keyField.placeholderString ?? "", "visible": panel.isVisible,
-                                  "provider": providerLabel.stringValue, "models": (0..<model.segmentCount).map { model.label(forSegment: $0) ?? "" },
-                                  "model": model.selectedSegment >= 0 ? model.label(forSegment: model.selectedSegment) ?? "" : "",
+                                  "provider": providerLabel.stringValue, "models": (0..<model.segmentCount).map { model.name(ofSegment: $0) },
+                                  "model": model.selectedSegment >= 0 ? model.name(ofSegment: model.selectedSegment) : "",
                                   "time": Date().timeIntervalSince1970]
         if let editor = keyField.currentEditor() as? NSTextView, let clip = editor.superview as? NSClipView {
             out["textHeight"] = editor.frame.height
@@ -712,7 +723,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         let models = AI.models(of: provider)
         providerLabel.stringValue = provider.name
         if model.segmentCount != models.count { model.segmentCount = models.count }
-        for (i, m) in models.enumerated() where model.label(forSegment: i) != m.name { model.setLabel(m.name, forSegment: i) }
+        for (i, m) in models.enumerated() where model.name(ofSegment: i) != m.name { model.setName(m.name, forSegment: i) }
         model.selectedSegment = models.firstIndex(of: AI.model) ?? 0
     }
 
@@ -780,6 +791,8 @@ final class SettingsController: NSObject, NSWindowDelegate {
             NSSound.beep()
         }
     }
+
+    @objc private func dockChanged() { DockIcon.show(dock.state == .on) }
 }
 
 extension SettingsController: NSTextFieldDelegate {

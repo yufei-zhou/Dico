@@ -402,6 +402,22 @@ final class HoverController {
         popup.close()
     }
 
+    /// The key pressed last is no longer a lookup: the quick lookup opens. With ⌥ the key that looks words up and ⌥Space
+    /// the box's shortcut, the ⌥ comes first and the word under the pointer is being read when the box opens: what that
+    /// reading comes back with is not shown, and closes nothing (`isStale`). (The box went a moment after it had opened
+    /// — a second, where the screen had to be read — whenever the pointer was on no word.)
+    func giveUpPress() {
+        for i in taps.indices { taps[i].disturbed() }
+        press += 1
+        interrupted = true
+        queuedPoint = nil
+        queuedFresh = false
+    }
+
+    /// What was read is for a press that is no longer the one to answer: another came since, or it turned out a
+    /// shortcut's. (A test's own readings are always answered.)
+    private func isStale(_ context: Context) -> Bool { !context.force && (context.tag != press || interrupted) }
+
     func mouseDown() {
         for i in taps.indices { taps[i].disturbed() }
         if heldSince != nil { interrupted = true }
@@ -486,7 +502,7 @@ final class HoverController {
         if case .elsewhere = place, only == nil, pid == nil,
            NSApp.windows.contains(where: { $0 is SettingsPanel && $0.isVisible && $0.frame.contains(point) }) {
             onTrace?(["result": "own window"])
-            noText(at: point)
+            noText(at: point, for: nil)
             return
         }
         if busy {
@@ -530,7 +546,9 @@ final class HoverController {
         let allowOCR = force || simulatedPID == nil
         let langs = OCRCapture.languages(of: dicts)
         let popupWindow = CGWindowID(popup.panel.windowNumber)
+        let late = debugCaptureDelay
         queue.async {
+            if late > 0 { Thread.sleep(forTimeInterval: late) }
             let t0 = Date()
             // Text the user selected and then asked about (never through the clipboard).
             var unplaced: AccessibilityCapture.Selection?
@@ -562,11 +580,11 @@ final class HoverController {
                     case .text(let c):
                         self.lookup(c, engine: engine, captureTime: tCapture, context: context)
                     case .secure:
-                        self.finish(trace: ["result": "secure"]); self.popup.close()
+                        self.finish(trace: ["result": "secure"]); if !self.isStale(context) { self.popup.close() }
                     case .none:
                         // (A password manager's window that Accessibility could not read is not read off the screen either.)
                         if allowOCR, AccessibilityCapture.secretsWindow(at: axPoint, excluding: [popupWindow]) {
-                            self.finish(trace: ["result": "secure"]); self.popup.close(); return
+                            self.finish(trace: ["result": "secure"]); if !self.isStale(context) { self.popup.close() }; return
                         }
                         if allowOCR, !force, !OCRCapture.hasPermission, !UserDefaults.standard.bool(forKey: "askedScreenCapture") {
                             // Text Accessibility can't read (PDF pages, images): OCR needs screen access. Ask once.
@@ -574,7 +592,7 @@ final class HoverController {
                             CGRequestScreenCaptureAccess()
                         }
                         guard allowOCR, OCRCapture.hasPermission else {
-                            self.finish(trace: ["result": "none", "captureMs": tCapture * 1000]); self.noText(at: point); return
+                            self.finish(trace: ["result": "none", "captureMs": tCapture * 1000]); self.noText(at: point, for: context); return
                         }
                         let ocr = self.ocr
                         Task {
@@ -587,7 +605,7 @@ final class HoverController {
                             } else if let c {
                                 self.lookup(c, engine: engine, captureTime: tCapture + tOCR, context: context)
                             } else {
-                                self.finish(trace: ["result": "none", "ocrMs": tOCR * 1000]); self.noText(at: point)
+                                self.finish(trace: ["result": "none", "ocrMs": tOCR * 1000]); self.noText(at: point, for: context)
                             }
                         }
                     }
@@ -623,7 +641,7 @@ final class HoverController {
                 } else {
                     self.finish(trace: ["result": "none", "source": "own"])
                     // A press on an empty part of the popup asks about the word it shows, in its sentence.
-                    if context.inPlace, context.fresh { self.askInContext(context) } else { self.noText(at: context.point) }
+                    if context.inPlace, context.fresh { self.askInContext(context) } else { self.noText(at: context.point, for: context) }
                 }
             }
         }
@@ -649,8 +667,11 @@ final class HoverController {
         if result.languageIsKnown, said == nil { recentLanguage = language }
     }
 
-    private func noText(at point: CGPoint) {
-        if popup.isVisible, !popup.keepAliveRegion.contains(point) { popup.close() }
+    /// Nothing to read where the key was pressed: the popup of the word before goes. (Not for a press given up
+    /// meanwhile, and never the quick lookup's box: that is not a word's popup.)
+    private func noText(at point: CGPoint, for context: Context?) {
+        if let context, isStale(context) { return }
+        if popup.isVisible, !popup.isQuick, !popup.keepAliveRegion.contains(point) { popup.close() }
     }
 
     private func lookup(_ c: CapturedText, engine: LookupEngine, captureTime: TimeInterval, context: Context) {
@@ -701,7 +722,8 @@ final class HoverController {
                         if case .unsure(let g)? = spelt { unsure = g; trace["guesses"] = g.words }
                         self.finish(trace: trace)
                         if !self.askAboutUnknown(c, word: word.text, guesses: unsure, anchor: anchor, key: key, context: context),
-                           !context.force, self.popup.isVisible, !self.popup.keepAliveRegion.contains(self.pointer()) { self.popup.close() }
+                           !self.isStale(context), !context.force, self.popup.isVisible, !self.popup.isQuick,
+                           !self.popup.keepAliveRegion.contains(self.pointer()) { self.popup.close() }
                         return
                     }
                     if case .offered(let g)? = spelt { result.guesses = g; trace["guesses"] = g }
@@ -1038,6 +1060,10 @@ final class HoverController {
                context: Context(point: pointer(), dicts: library.popupDictionaries, force: !moved, fresh: !moved, tag: press, inPlace: false,
                                 language: debugLanguage))
     }
+
+    /// Tests: every reading of the screen comes back this much later (the pointer on a picture, read off the screen:
+    /// up to a second).
+    var debugCaptureDelay: TimeInterval = 0
 
     /// Tests: as if a capture had been out for `seconds` without coming back.
     func debugStall(for seconds: TimeInterval) {

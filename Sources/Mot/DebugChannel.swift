@@ -41,6 +41,7 @@ final class DebugChannel {
     /// Mot's windows are laid out and drawn as usual but are not seen and let the mouse through:
     /// tests of what they show don't cover what the user is doing.
     private var ghost = false
+    private var debugSessionEnds = 0
     private var ghostTimer: Timer?
     private func setGhost(_ on: Bool) {
         ghost = on
@@ -53,10 +54,32 @@ final class DebugChannel {
     private func applyGhost() {
         // (Not quite nothing: a window that cannot be seen at all is no longer painted, and so cannot be pictured.)
         let alpha: CGFloat = ghost ? 0.004 : 1
-        for w in NSApp.windows where w.alphaValue != alpha || w.ignoresMouseEvents != ghost {
+        for w in NSApp.windows where underDesktop[w.windowNumber] == nil && (w.alphaValue != alpha || w.ignoresMouseEvents != ghost) {
             w.alphaValue = alpha
             w.ignoresMouseEvents = ghost
         }
+    }
+
+    /// Windows pictured as the screen draws them (`realshot`): the level each was at.
+    private var underDesktop: [Int: NSWindow.Level] = [:]
+    /// A window as the screen really draws it — its materials, the system's own controls —, where nobody sees it: under
+    /// the desktop's picture, and only there opaque. (`snapshot` has the views draw themselves, which is not always
+    /// what the screen shows.) Its number is written for `screencapture -l`; off: unseen again, then back at its level.
+    private func realShot(_ w: NSWindow, on: Bool) {
+        if on {
+            if underDesktop[w.windowNumber] == nil { underDesktop[w.windowNumber] = w.level }
+            w.ignoresMouseEvents = true
+            w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+            w.alphaValue = 1
+            w.displayIfNeeded()
+        } else if let level = underDesktop[w.windowNumber] {
+            w.alphaValue = ghost ? 0.004 : 1
+            w.level = level
+            underDesktop[w.windowNumber] = nil
+        }
+        let f = w.frame
+        write("realshot.json", ["number": w.windowNumber, "on": on, "level": w.level.rawValue, "alpha": w.alphaValue,
+                                "frame": [f.minX, f.minY, f.width, f.height], "scale": w.backingScaleFactor, "time": Date().timeIntervalSince1970])
     }
 
     /// A click at a point of one of Mot's pages (points from its top-left), sent to the window as
@@ -365,8 +388,9 @@ final class DebugChannel {
                         + ($0.keyEquivalentModifierMask.contains(.shift) ? "⇧" : "") + ($0.keyEquivalent == "\r" ? "↩" : $0.keyEquivalent))
                 }]
             }
+            app.prepareStatusMenu()
             write("menus.json", ["policy": NSApp.activationPolicy().rawValue, "built": app.menusBuilt, "menus": menus,
-                                 "status": app.statusItem?.menu?.items.filter { !$0.isSeparatorItem }.map(\.title) ?? [],
+                                 "status": app.statusMenu?.items.filter { !$0.isHidden }.map { $0.isSeparatorItem ? "—" : $0.title } ?? [],
                                  "active": NSApp.isActive, "time": Date().timeIntervalSince1970])
         case "menu":         // menu <title> — the item of that title in the app's menus, chosen (as a click would)
             let title = parts.count > 1 ? String(parts[1]) : ""
@@ -374,7 +398,7 @@ final class DebugChannel {
                 for i in m?.items ?? [] { if i.title == title { return i }; if let f = find(i.submenu) { return f } }
                 return nil
             }
-            if let i = find(NSApp.mainMenu) ?? find(app.statusItem?.menu), let action = i.action {
+            if let i = find(NSApp.mainMenu) ?? find(app.statusMenu), let action = i.action {
                 NSApp.sendAction(action, to: i.target, from: i)
             }
         case "wordcmd":      // wordcmd <command> — a command of the dictionary window, as its menu sends it (1, 2, delete, d…)
@@ -442,6 +466,17 @@ final class DebugChannel {
         case "quick":        // quick [x y w h] — the quick lookup opened (or closed), under the icon or the place given (Cocoa coordinates)
             let n = (parts.count > 1 ? parts[1] : "").split(separator: " ").compactMap { Double($0) }
             app.toggleQuick(at: n.count == 4 ? CGRect(x: n[0], y: n[1], width: n[2], height: n[3]) : nil)
+        case "iconsession":  // iconsession begin [right]|end — the icon's session, as macOS 27 hands it over → status.json's "session"
+            if parts.count > 1, parts[1].hasPrefix("begin") {
+                debugSessionEnds = 0
+                app.iconSessionBegan(buttons: parts[1].hasSuffix("right") ? 2 : 1, control: false) { [weak self] in self?.debugSessionEnds += 1 }
+            } else { app.iconSessionEnded() }
+        case "nomenu":       // nomenu — the icon's menu is not opened from here on
+            app.debugNoMenu = true
+        case "quickkey":     // quickkey — the quick lookup's shortcut, as the system hands it over
+            app.panel?.onQuickHotKey?()
+        case "slowcapture":  // slowcapture <ms> — every reading of the screen comes back that much later
+            app.hover.debugCaptureDelay = (Double(parts.count > 1 ? parts[1] : "") ?? 0) / 1000
         case "popupsearch":  // popupsearch <text> — typed into the popup's search field, then ↩
             app.popup.searchField.stringValue = parts.count > 1 ? String(parts[1]) : ""
             app.popup.searchEntered()
@@ -524,7 +559,8 @@ final class DebugChannel {
                                   "front": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
                                   "menuBar": NSWorkspace.shared.menuBarOwningApplication?.bundleIdentifier ?? "",
                                   "active": NSApp.isActive, "runningActive": NSRunningApplication.current.isActive,
-                                  "popupKey": app.popup.panel.isKeyWindow, "time": Date().timeIntervalSince1970])
+                                  "popupKey": app.popup.panel.isKeyWindow, "lit": app.iconLit, "session": app.debugIconSession, "givenBack": debugSessionEnds,
+                                  "highlighted": app.statusItem?.button?.isHighlighted ?? false, "time": Date().timeIntervalSince1970])
         case "panelkey", "settingskey", "popupkey":  // panelkey <keycode> <char> [cmd opt shift caps …] — a key pressed in that window
             // …as macOS hands it over: through the app's event queue (the window is not focused for it).
             let a = parts.count > 1 ? parts[1].split(separator: " ").map(String.init) : []
@@ -566,6 +602,10 @@ final class DebugChannel {
             let name = parts.count > 1 ? parts[1] : "popup"
             let w: NSWindow? = name == "panel" ? app.panel?.panel : name == "settings" ? app.panel?.settings.window : app.popup.panel
             if let w { snapshot(w, name: name) }
+        case "realshot":  // realshot popup|panel|settings [off] → realshot.json (the window's number, for `screencapture -l`)
+            let a = (parts.count > 1 ? parts[1] : "popup").split(separator: " ").map(String.init)
+            let w: NSWindow? = a.first == "panel" ? app.panel?.panel : a.first == "settings" ? app.panel?.settings.window : app.popup.panel
+            if let w { realShot(w, on: a.last != "off") }
         case "scanwindow": scanWindow(parts.count > 1 ? parts[1] : "")
         case "shotwindow": shotWindow(parts.count > 1 ? parts[1] : "")
         case "selectword": selectWord(parts.count > 1 ? parts[1] : "")

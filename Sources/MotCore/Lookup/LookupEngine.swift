@@ -1926,6 +1926,16 @@ public final class LookupEngine: @unchecked Sendable {
         return nil
     }
 
+    /// The word the page a word opens begins with, where that is another word and its entry is the page's answer to
+    /// this one: "po" opens on polonium (Po, its symbol), "kg" on kilogram. nil where the page begins with the word's
+    /// own entry, with a place inside an entry (an expression's), or with the entry a phrase is only found in.
+    public func leadingWord(of r: LookupResult, for word: String, in dicts: [MotDictionary]) -> String? {
+        let ids = Set(dicts.map(\.id))
+        guard let a = r.sections.first(where: { ids.contains($0.dictionary.id) })?.articles.first, a.anchor == nil else { return nil }
+        guard Fold.key(a.headword) != Fold.key(word), !Self.notOwnEntry(word, a.headword) else { return nil }
+        return a.headword
+    }
+
     /// Where a list's row's word is looked for, and in what language: its row's language's dictionaries ("pain  FR");
     /// for a row that says none, those of the one language whose dictionaries spell the word so — of those that answer
     /// at once (not the system's) —, else all of them, the language left to the lookup ("manger", "pain": both
@@ -1971,6 +1981,13 @@ public final class LookupEngine: @unchecked Sendable {
         if let g = indexedGloss(of: word, in: mine) { return said(g) }
         let form = Fold.key(r.headword) != Fold.key(word) && !Self.notOwnEntry(word, r.headword)
         if form, let g = indexedGloss(of: r.headword, in: mine) { return said(g) }
+        // The page begins with another word's entry, its answer to this one — "po": polonium, whose symbol it is —:
+        // the row says that word, as the page does, not an entry further down it (PO, the post office).
+        if follow, let lead = leadingWord(of: r, for: word, in: mine), Fold.key(lead) != Fold.key(r.headword) {
+            if let g = indexedGloss(of: lead, in: mine) { return said(g) }
+            let g = readGloss(of: lead, in: mine, hint: r.language, follow: false).gloss
+            if !g.isEmpty { return said(g) }
+        }
         let ids = Set(mine.map(\.id))
         let articles = r.sections.filter { ids.contains($0.dictionary.id) }.flatMap(\.articles).filter { a in
             a.anchor != nil || Fold.key(a.headword) == Fold.key(word) || (form && Fold.key(a.headword) == Fold.key(r.headword))

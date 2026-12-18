@@ -61,7 +61,7 @@ main() {
       pids.forEach(p => { const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(p)); if (!a.isNil()) a.terminate; });
     }' $pids >/dev/null 2>&1 </dev/null || true
     for _ in $(seq 1 40); do running >/dev/null || break; sleep 0.25; done
-    if running >/dev/null; then fail "Dico 没有退出。请先退出它（菜单栏 Dico › Quit Dico），再运行一次。"; fi
+    if running >/dev/null; then fail "Dico 没有退出。请先退出它（右键点菜单栏图标 › Quit Dico），再运行一次。"; fi
   fi
   rm -rf "$TARGET"
   ditto "$tmp/$NAME.app" "$TARGET"

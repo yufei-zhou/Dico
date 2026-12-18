@@ -53,6 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/yufei-zhou/Dico/main/install.sh | b
 - 菜单栏图标上点右键可以暂停取词（Pause Word Capture）。
 - 想让 Dico 随登录自动打开，在设置里打开 Open at login。
 - 生词本在菜单 File 里导入和导出（CSV、文本，或 merriam-webster.com 保存下来的 Saved Words 网页）。
+- 不想在程序坞里看到它：关掉设置里的「Show in Dock」。这时屏幕顶部没有 Dico 自己的菜单，⌘Tab 里也没有它（macOS 的规定）；快捷键照常，导入和导出在菜单栏图标的右键菜单里。程序坞的「最近使用的应用」里可能还留着它的图标，拖出去即可。
 
 ## AI（可选）
 

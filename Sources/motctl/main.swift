@@ -833,6 +833,35 @@ case "gloss":
     let quick = scope.language == nil ? nil : time("indexed") { engine.indexedGloss(of: args[1], in: scope.dicts) }
     let read = time("read") { engine.readGloss(of: args[1], in: scope.dicts, hint: scope.language) }
     print("language: \(scope.language ?? "-")\nindexed: \(quick ?? "-")\nread: \(read.isEmpty ? "-" : read)")
+case "leadscan":
+    // leadscan [words] [from] — of the words of the first dictionary with an index of Chinese (some thousands, evenly):
+    // those whose page begins with another word's entry than their own, what their row says now and what that entry's
+    // word says
+    let lib = Library(root: libraryRoot())
+    let engine = LookupEngine(library: lib)
+    let dicts = lib.panelDictionaries
+    guard let m = dicts.compactMap({ $0 as? MDictDictionary }).first(where: { $0.chineseLine(of: "water") != nil }) else { fail("no dictionary with Chinese") }
+    let words = m.index.visibleKeys()
+    let most = args.count > 1 ? Int(args[1]) ?? 3000 : 3000
+    let step = max(1, words.count / max(1, most)), from = args.count > 2 ? Int(args[2]) ?? 0 : 0
+    var seen = 0, other = 0, changed = 0
+    for i in stride(from: from, to: words.count, by: step) {
+        autoreleasepool {
+            let w = words[i]
+            let scope = engine.glossScope(of: w, in: dicts, language: nil)
+            guard let r = engine.lookup(w, in: scope.dicts, hint: scope.language) else { return }
+            seen += 1
+            let code = r.language?.split(separator: "-").first.map(String.init)
+            let mine = code.map { c in scope.dicts.filter { $0.languages.contains { $0.hasPrefix(c) } } } ?? scope.dicts
+            guard let lead = engine.leadingWord(of: r, for: w, in: mine.isEmpty ? scope.dicts : mine) else { return }
+            other += 1
+            let now = engine.indexedGloss(of: w, in: mine) ?? "-"
+            let then = engine.indexedGloss(of: lead, in: mine) ?? "-"
+            if now != then { changed += 1 }
+            print("\(w)\t→ \(lead)\t[\(r.sections.first?.dictionary.shortTitle ?? "")]\t\(now)\t⇒ \(then)")
+        }
+    }
+    print("\(seen) words looked up, \(other) open on another word's entry, \(changed) of them would say something else")
 case "poslabels":
     // poslabels <dict> [entries] — the parts of speech a dictionary's entries say, as written and as a list's row labels
     // them, how often and in which word first (some thousands of its words, evenly; a system dictionary's: the words of

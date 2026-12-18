@@ -153,7 +153,9 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// `quickEntryWidth`). It goes at Esc, a click anywhere else, or the icon again; the pointer being elsewhere does
     /// not fade it away, and no key looks up the word under the pointer meanwhile (see HoverController). A word read
     /// on the screen takes the popup back.
-    private(set) var isQuick = false
+    private(set) var isQuick = false { didSet { if isQuick != oldValue { onQuick?(isQuick) } } }
+    /// The box hangs from the menu bar's icon, or no longer does (closed, or a word read on the screen took the popup).
+    var onQuick: ((Bool) -> Void)?
     /// When it last went: the click that closes it (any click outside it does) comes to the icon as well, a moment later.
     private(set) var quickClosed = Date.distantPast
     /// What was left in the field (what was looked up there last, or typed) stands in it when it is opened again,

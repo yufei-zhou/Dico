@@ -509,7 +509,9 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
             field.heightAnchor.constraint(equalToConstant: field.intrinsicContentSize.height + 2 * Self.fieldRoom),
             rule.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18),
             rule.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -18),
-            rule.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 12 - Self.fieldRoom),
+            // (In the middle between the two highlights, the selected text's over it and the first row's under it: 7 pt
+            // from each, with `listTop` — its line is drawn half a point above its top.)
+            rule.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 7.5 - Self.fieldRoom),
             progress.leadingAnchor.constraint(equalTo: rule.leadingAnchor),
             progress.trailingAnchor.constraint(equalTo: rule.trailingAnchor),
             progress.centerYAnchor.constraint(equalTo: rule.centerYAnchor),
@@ -573,7 +575,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     private func updateModeBar() {
         let typing = !typed.isEmpty
         modeBar.isHidden = typing
-        listTop.constant = typing ? 6 : 34
+        listTop.constant = typing ? 5.5 : 34
         let left = NSMutableParagraphStyle()
         left.alignment = .left
         for (b, mode) in [(recentButton, ListMode.recent), (starredButton, ListMode.starred)] {
@@ -865,7 +867,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         alert.beginSheetModal(for: panel)
     }
 
-    /// The close button, ⌘W: the window goes, the app stays (in the Dock, and reading words on the screen).
+    /// The close button, ⌘W: the window goes, the app stays (in the menu bar, and reading words on the screen).
     func windowShouldClose(_ sender: NSWindow) -> Bool { hide(); return false }
 
     private func saveState() {

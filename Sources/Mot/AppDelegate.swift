@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine = LookupEngine(library: library)
         scheme = DictionarySchemeHandler(library: library)
         popup = PopupController(library: library, scheme: scheme)
+        popup.onQuick = { [weak self] on in self?.lightIcon(on) }
         popup.lookup = { [weak self] link in
             self.flatMap { $0.engine.lookup(link: link.key, fragment: link.fragment, from: link.dictionary, in: $0.library.popupDictionaries) }
         }
@@ -46,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hover.start()
         words = WordStore(root: library.root)
         panel = PanelController(library: library, engine: engine, scheme: scheme, words: words)
+        DockIcon.followWindows()
         popup.onOpenInWindow = { [weak self] r in
             self?.popup.close()
             // (The word as the popup's page lit reads it, in that language: French "pain" stays French.)
@@ -120,7 +122,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ⌥Space with ⌥ as the capture key: the Space makes it a shortcut, not a lookup of the word under the
         // pointer — as any other key pressed with ⌥ does, which the key monitor sees and this one it does not.
         panel?.onHotKey = { [weak self] in self?.hover.keyDown() }
-        panel?.onQuickHotKey = { [weak self] in self?.hover.keyDown(); self?.toggleQuick() }
+        // (The box open already: its own shortcut closes it — also where it could not take the keys, and a key typed
+        // elsewhere would close it first, for the shortcut to open it again.)
+        panel?.onQuickHotKey = { [weak self] in
+            guard let self else { return }
+            if !self.popup.isQuick { self.hover.keyDown() }
+            self.toggleQuick()
+        }
         panel?.aiConfigured = { [weak self] in self?.assistant.isConfigured ?? false }
 
         if let dir = env["MOT_DEBUG_DIR"] {
@@ -367,27 +375,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pause2 = item("Pause Word Capture", "pause")
         pauseItems.append(pause2)
         let m = NSMenu()
-        [item("Open Dictionary", "window"), pause2, .separator(), item("Settings…", ","), .separator(),
-         NSMenuItem(title: "Quit Dico", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")].forEach { m.addItem($0) }
+        onlyInMenus = [item("Import Dictionary…", "o"), item("Import Words…", "importwords"), item("Export Saved Words…", "exportwords"), .separator(),
+                       item("About Dico", "about")]
+        ([item("Open Dictionary", "window"), pause2, .separator()] + onlyInMenus + [item("Settings…", ","), .separator(),
+         NSMenuItem(title: "Quit Dico", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")]).forEach { m.addItem($0) }
         // A click is the quick lookup; the menu is the other button's (or ⌃ and a click).
         statusMenu = m
         status.button?.target = self
         status.button?.action = #selector(statusPressed(_:))
         status.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        if #available(macOS 27.0, *) { status.expandedInterfaceDelegate = self }
         statusItem = status
     }
 
-    private var statusMenu: NSMenu?
+    /// The icon is lit for as long as its box hangs from it, as an icon whose menu is open is. (It only flashed at the
+    /// click.) Since macOS 27 the system lights it itself, for a click it has handed over as a "session"
+    /// (`iconSessionBegan`): the session is given back here when the box goes any other way than by the icon. Before
+    /// that the button is lit by hand — it puts its own light out when the click is let go, so it is lit again then,
+    /// and kept so.
+    private func lightIcon(_ on: Bool) {
+        iconLit = on
+        if #available(macOS 27.0, *) {
+            if !on { endIconSession?(); endIconSession = nil }
+            return
+        }
+        statusItem?.button?.highlight(on)
+        lightKeeper?.invalidate()
+        lightKeeper = nil
+        guard on else { return }
+        let keeper = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.iconLit, let button = self.statusItem?.button else { return }
+                if NSEvent.pressedMouseButtons == 0, !button.isHighlighted { button.highlight(true) }
+            }
+        }
+        // (While the click is still held too: the button follows the mouse in a loop of its own.)
+        RunLoop.main.add(keeper, forMode: .common)
+        lightKeeper = keeper
+    }
+    private(set) var iconLit = false
+    private var lightKeeper: Timer?
+
+    // MARK: The icon's session (macOS 27)
+
+    /// Gives the session under way back to the system (its light goes out). Nil: none.
+    private var endIconSession: (@MainActor () -> Void)?
+    private var iconSessionStart = Date.distantPast
+    private var quickOpened = Date.distantPast
+    /// How close two things are that one click did (the system's call and the button's own, in either order).
+    private static let oneClick: TimeInterval = 0.3
+    /// Tests: what the last session came to.
+    private(set) var debugIconSession = ""
+
+    /// The system has taken a click on the icon and lit it. The box opens under it; where it is open already (by its
+    /// shortcut: no session then), the click closes it, as it always has. The other button's click, or ⌃ with it, is
+    /// the menu's.
+    /// - Parameter buttons: the mouse buttons down. end: gives the session back.
+    func iconSessionBegan(buttons: Int, control: Bool, end: @escaping @MainActor () -> Void) {
+        iconSessionStart = Date()
+        func giveBack(_ why: String) { debugIconSession = why; DispatchQueue.main.async { end() } }
+        if buttons & 2 != 0 || control {
+            giveBack("menu")
+            DispatchQueue.main.async { [weak self] in self?.showStatusMenu() }
+            return
+        }
+        if popup.isQuick, popup.isVisible {
+            // (Opened by this very click — the button's own call came first: the session is its light.)
+            if Date().timeIntervalSince(quickOpened) < Self.oneClick { endIconSession = end; debugIconSession = "adopted"; return }
+            endIconSession = end
+            debugIconSession = "closed"
+            popup.close()
+            return
+        }
+        // (The click that closes the box — any click outside it does — is not to open it again.)
+        if Date().timeIntervalSince(popup.quickClosed) < Self.oneClick { giveBack("closed just before"); return }
+        endIconSession = end
+        debugIconSession = "opened"
+        toggleQuick()
+        if !(popup.isQuick && popup.isVisible) { endIconSession = nil; giveBack("not opened") }
+    }
+
+    /// The system has ended the session (the icon clicked again, another icon's menu opened, …): the box goes with it.
+    /// (Not one ended as it began: were the box's taking the keys to end it, the box would never open.)
+    func iconSessionEnded() {
+        endIconSession = nil
+        guard Date().timeIntervalSince(iconSessionStart) > Self.oneClick else { debugIconSession += ", ended at once"; return }
+        debugIconSession += ", ended"
+        if popup.isQuick, popup.isVisible { popup.close() }
+    }
+
+    private(set) var statusMenu: NSMenu?
+    /// What the app's menus have and the icon's does not: in it too while the app is out of the Dock, and so without menus.
+    private var onlyInMenus: [NSMenuItem] = []
 
     @objc private func statusPressed(_ sender: Any?) {
         let e = NSApp.currentEvent
-        guard e?.type == .rightMouseDown || e?.modifierFlags.contains(.control) == true else { toggleQuick(byClick: true); return }
+        guard e?.type == .rightMouseDown || e?.modifierFlags.contains(.control) == true else {
+            // (This click was the session's: seen to there.)
+            if Date().timeIntervalSince(iconSessionStart) < Self.oneClick { return }
+            toggleQuick(byClick: true)
+            return
+        }
+        // (…and so was this one.)
+        if Date().timeIntervalSince(iconSessionStart) < Self.oneClick { return }
+        showStatusMenu()
+    }
+
+    /// Tests: the icon's menu is not opened (it would be on the user's screen).
+    var debugNoMenu = false
+
+    private func showStatusMenu() {
         if popup.isQuick { popup.close() }
+        prepareStatusMenu()
+        if debugNoMenu { return }
         // (The item shows a menu it has: it has this one for as long as it is open.)
         statusItem?.menu = statusMenu
         statusItem?.button?.performClick(nil)
         statusItem?.menu = nil
     }
+
+    func prepareStatusMenu() { onlyInMenus.forEach { $0.isHidden = DockIcon.isShown } }
 
     /// The quick lookup under the menu bar's icon: opened, or closed if it is open.
     /// - Parameter byClick: on the icon. (The click that closes it — any click outside it does — comes to the icon as
@@ -395,6 +502,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func toggleQuick(byClick: Bool = false, at place: CGRect? = nil) {
         if popup.isQuick, popup.isVisible { popup.close(); return }
         if byClick, Date().timeIntervalSince(popup.quickClosed) < 0.3 { return }
+        // (A word being read for the key pressed just before — the ⌥ of ⌥Space — is not this box's to show, nor to close.)
+        hover.giveUpPress()
+        quickOpened = Date()
         // (A test's windows take no keys — but for the one test of just that: MOT_TAKE_KEYS.)
         popup.openQuick(under: place ?? quickAnchor(), takeKeys: debug == nil || ProcessInfo.processInfo.environment["MOT_TAKE_KEYS"] != nil)
     }
@@ -430,6 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // (Which build this is: the number of commits it was made from, and the commit — as the build wrote them.)
             let info = Bundle.main.infoDictionary ?? [:]
             let build = [info["CFBundleVersion"] as? String, info["DicoCommit"] as? String].compactMap { $0 }.filter { !$0.isEmpty && $0 != "unknown" }
+            NSApp.activate(ignoringOtherApps: true)   // (from the icon's menu another app is in front)
             NSApp.orderFrontStandardAboutPanel(options: build.isEmpty ? [:] : [.version: build.joined(separator: " · ")])
         case "window": panel.show(query: nil)
         case "pause":
@@ -549,5 +660,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // (Read again in turn with the imports asked for meanwhile: the same file dropped in again would be built into the
         // same place at the same time.)
         lib.makeChineseIndexes(after: { for r in outdated { Library.importQueue.sync { _ = try? lib.importMDX(URL(fileURLWithPath: r.mdxPath)) } } })
+    }
+}
+
+/// macOS 27: an icon in the menu bar that opens a window of its own is lit by the system, for as long as the "session"
+/// it begins at the click lasts. (Lighting the button by hand draws nothing there any more.)
+@available(macOS 27.0, *)
+extension AppDelegate: @preconcurrency NSStatusItemExpandedInterfaceDelegate {
+    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        iconSessionBegan(buttons: NSEvent.pressedMouseButtons, control: NSEvent.modifierFlags.contains(.control)) { session.cancel() }
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        iconSessionEnded()
     }
 }

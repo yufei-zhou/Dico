@@ -5,7 +5,8 @@
 # a second Dico beside the installed one, and opened from there it ran beside it, on the same words and settings.)
 # Signs with MOT_SIGN_IDENTITY, else the first code-signing identity in the
 # keychain (a stable signature keeps the Accessibility permission across rebuilds), else ad hoc.
-# LSUIElement stays on: the app makes itself a regular one (Dock icon, menus) at launch, and a test
+# LSUIElement stays on: the app makes itself a regular one (Dock icon, menus) at launch — unless its icon
+# in the Dock is switched off in Settings, which then never shows there for a moment either — and a test
 # instance (MOT_GHOST) never does, so tests never show in the Dock or take the front.
 set -euo pipefail
 cd "$(dirname "$0")/.."
