@@ -603,9 +603,9 @@ enum Shell {
       const white = document.createElement('b'); white.id = 'lit'; chips.appendChild(white);
       pending = new Set();
       sections = d.sections;
-      // (The dictionaries of each language together, each run after its language: in the window always, so that its
-      // tabs start where they always do; in the popup, whose key says the language, only for a word of two.)
-      const named = d.mode === 'window' || new Set(sections.map(s => s.lang || '')).size > 1;
+      // (The dictionaries of each language together, each run after its language — always, in the window and in the
+      // popup: the tabs start where they always do, and the page says which language it reads the word in. The popup
+      // named it for a word of two languages only: its key says the language, but the box typed into has no key.)
       let run = null, page = null;
       sections.forEach((s, i) => {
         const sec = document.createElement('section');
@@ -620,7 +620,7 @@ enum Shell {
           page = document.createElement('div'); page.className = 'page off'; page.dataset.lang = s.lang || '';
           main.appendChild(page); pages.push(page);
           const group = document.createElement('div'); group.className = 'lang'; chips.appendChild(group);
-          if (named && s.lang) { const l = document.createElement('em'); l.textContent = s.lang.split('-')[0].toUpperCase(); group.appendChild(l); }
+          if (s.lang) { const l = document.createElement('em'); l.textContent = s.lang.split('-')[0].toUpperCase(); group.appendChild(l); }
           run = document.createElement('div'); run.className = 'run'; group.appendChild(run);
         }
         page.appendChild(sec); secList.push(sec); pageOf.push(pages.length - 1);
