@@ -31,17 +31,24 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
     required init?(coder: NSCoder) { fatalError() }
 
     /// A column's name, half a point higher than the system writes it: the header's middle is that of all its height,
-    /// the line under it included, and the name is read against the band over the line.
+    /// the line under it included, and the name is read against the band over the line. And over what is in its column:
+    /// the dictionaries' names begin 2 pt further in than the header of any column but the first does, the boxes ticked
+    /// are in the middle of theirs. (Its `drawInterior` only: with the whole cell drawn by this class the system gives
+    /// the header another ground, grey, and a second line.)
     private final class HeaderCell: NSTableHeaderCell {
+        var indent: CGFloat = 0
         override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
-            super.drawInterior(withFrame: cellFrame.offsetBy(dx: 0, dy: controlView.isFlipped ? -0.5 : 0.5), in: controlView)
+            super.drawInterior(withFrame: cellFrame.offsetBy(dx: indent, dy: controlView.isFlipped ? -0.5 : 0.5), in: controlView)
         }
     }
 
     private func column(_ id: String, _ title: String, width: CGFloat, range: ClosedRange<CGFloat>? = nil,
-                        resizing: NSTableColumn.ResizingOptions = []) {
+                        resizing: NSTableColumn.ResizingOptions = [], indent: CGFloat = 0, centred: Bool = false) {
         let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
-        c.headerCell = HeaderCell(textCell: title)
+        let header = HeaderCell(textCell: title)
+        header.indent = indent
+        if centred { header.alignment = .center }
+        c.headerCell = header
         c.width = width
         c.minWidth = range?.lowerBound ?? width
         c.maxWidth = range?.upperBound ?? width
@@ -52,9 +59,9 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
     private func build() {
         // The labels' edge is dragged; the dictionaries' names take whatever room is left (one too long scrolls).
         column("label", "Label", width: 120, range: 64...240, resizing: .userResizingMask)
-        column("title", "Dictionary", width: 140, range: 90...2000, resizing: .autoresizingMask)
-        column("panel", "Window", width: 50)
-        column("popup", "Popup", width: 44)
+        column("title", "Dictionary", width: 140, range: 90...2000, resizing: .autoresizingMask, indent: 2)
+        column("panel", "Window", width: 50, centred: true)
+        column("popup", "Popup", width: 44, centred: true)
         table.style = .inset
         table.rowHeight = Self.rowHeight
         table.usesAlternatingRowBackgroundColors = false
@@ -105,10 +112,13 @@ final class DictionaryListView: NSView, NSTableViewDataSource, NSTableViewDelega
             // (Under the card's upper line, no lower: the columns' names are in the middle of the band over their own
             // line — 2 pt low, with 4 pt left over them. The header is white to its corners, the card round: `build`
             // rounds the list's own upper corners inside the card's.)
-            scroll.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
             heightConstraint,
-            buttons.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
+            // (Its edge under the labels' first letters.)
+            buttons.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            // (As far from the last row over it as from the card's line under it: the list has 5 pt of its own under
+            // the row.)
+            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 5),
             buttons.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
             importBar.leadingAnchor.constraint(equalTo: buttons.trailingAnchor, constant: 14),
             importBar.centerYAnchor.constraint(equalTo: buttons.centerYAnchor),

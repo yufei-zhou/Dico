@@ -66,10 +66,60 @@ extension NSWindow {
     }
 }
 
+/// A key held for the app, watched from another thread: the system hands a hot key to its app and to no other, whether
+/// or not the app is there to take it — an app that had stopped answering with Esc in its hands would have taken Esc
+/// from every app until it was quit. The main thread says twice a second that it is there; not heard from for
+/// `limit`, the key is given back to the system from here, and the app takes it again when it answers.
+private final class HotKeyWatch: @unchecked Sendable {
+    static let limit: UInt64 = 2_000_000_000
+    private let lock = NSLock()
+    private var ref: EventHotKeyRef?
+    private var heard = DispatchTime.now().uptimeNanoseconds     // (a clock that stands still while the Mac sleeps)
+    private var gone = false
+    private let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "local.dico.hotkey.watch", qos: .userInteractive))
+
+    init(_ ref: EventHotKeyRef) {
+        self.ref = ref
+        source.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(50))
+        source.setEventHandler { [weak self] in self?.look() }
+        source.resume()
+    }
+
+    private func look() {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = ref, DispatchTime.now().uptimeNanoseconds &- heard > Self.limit else { return }
+        UnregisterEventHotKey(r)
+        ref = nil
+        gone = true
+        HotKey.stalls += 1
+    }
+
+    /// The main thread is there. False: the key was given back while it was not.
+    func here() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        heard = DispatchTime.now().uptimeNanoseconds
+        return !gone
+    }
+
+    /// Over: the key, where it is still held, is the caller's to give back.
+    func end() -> EventHotKeyRef? {
+        source.cancel()
+        lock.lock(); defer { lock.unlock() }
+        defer { ref = nil }
+        return ref
+    }
+}
+
 /// A system-wide shortcut (Carbon hot keys need no extra permission).
 @MainActor
 final class HotKey {
     private var ref: EventHotKeyRef?
+    private var watch: HotKeyWatch?
+    private var pulse: Timer?
+    /// The key was given back to the system while the app did not answer (`HotKeyWatch`), and the app answers again.
+    var onLetGo: (() -> Void)?
+    /// Tests: how often that has happened.
+    nonisolated(unsafe) static var stalls = 0
     private let id: UInt32
     nonisolated(unsafe) private static var handlers: [UInt32: () -> Void] = [:]
     nonisolated(unsafe) private static var nextID: UInt32 = 1
@@ -77,8 +127,38 @@ final class HotKey {
 
     /// "ctrl+space", "opt+cmd+d", "ctrl+shift+f1"… Returns nil when the text is invalid or the
     /// shortcut is already taken.
-    init?(_ spec: String, handler: @escaping () -> Void) {
+    convenience init?(_ spec: String, handler: @escaping () -> Void) {
         guard let (code, mods) = Self.parse(spec) else { return nil }
+        self.init(code: code, modifiers: mods, handler: handler)
+    }
+
+    /// Esc by itself, which is no shortcut to record (`parse`): a popup's for as long as it is up.
+    /// (No key of its own, as a shortcut is: a key every app has a use for. Watched, so that it is never kept from them.)
+    static func escape(handler: @escaping () -> Void) -> HotKey? {
+        guard let key = HotKey(code: UInt32(kVK_Escape), modifiers: 0, handler: handler), let ref = key.ref else { return nil }
+        key.watch = HotKeyWatch(ref)
+        let pulse = Timer(timeInterval: 0.5, repeats: true) { [weak key] _ in MainActor.assumeIsolated { key?.pulsed() } }
+        RunLoop.main.add(pulse, forMode: .common)
+        key.pulse = pulse
+        return key
+    }
+
+    private func pulsed() {
+        guard let watch, !watch.here() else { return }
+        unregister()
+        onLetGo?()
+    }
+
+    /// Tests: whether the system would give Esc to this app alone — not while the app holds it already.
+    static var escapeIsFree: Bool {
+        var r: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: OSType(0x4D4F5421), id: 0),
+                                         GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &r)
+        if let r { UnregisterEventHotKey(r) }
+        return status == noErr
+    }
+
+    private init?(code: UInt32, modifiers mods: UInt32, handler: @escaping () -> Void) {
         Self.installHandler()
         id = Self.nextID
         Self.nextID += 1
@@ -91,6 +171,9 @@ final class HotKey {
     }
 
     func unregister() {
+        pulse?.invalidate()
+        pulse = nil
+        if let watch { ref = watch.end(); self.watch = nil }
         if let ref { UnregisterEventHotKey(ref) }
         ref = nil
         Self.handlers[id] = nil

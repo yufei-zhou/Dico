@@ -18,12 +18,17 @@ public enum WordReferenceFE {
     static let fewest = 4
 
     /// Added to the dictionary's stylesheet: the line of the folded phrases (a click opens it; a highlighted
-    /// phrase or a place a link names inside opens it too, as any folded part).
+    /// phrase or a place a link names inside opens it too, as any folded part). Its speakers in the middle of the
+    /// capitals beside them, not on the line they stand on. Its rules halfway between the lines of text over and under
+    /// them: with the same margin on both sides a rule stood 10 px under the letters and 15 over the next.
     public static let css = "details.mot-phrases>summary{list-style:none;cursor:pointer;color:#2b63c6;padding:3px 0;-webkit-user-select:none}"
         + "details.mot-phrases>summary::-webkit-details-marker{display:none}"
         + "details.mot-phrases>summary::after{content:\" \\25B8\"}"
         + "details.mot-phrases[open]>summary::after{content:\" \\25BE\"}"
         + "details.mot-phrases>summary:hover{text-decoration:underline}"
+        + "details.mot-phrases{margin-top:-3px}"
+        + "img.spkr{vertical-align:-2px}"
+        + "hr{margin:10.25px 0 4.75px}"
 
     /// The entry with its phrases at the end folded (as it is when they are fewer than `fewest`, or when it is not
     /// laid out as described above).

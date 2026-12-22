@@ -20,33 +20,37 @@ enum Shell {
     /* Taller than half of what shows (the smallest window, the largest text): it goes up with the page, or the entry
        has a line or two under it. */
     header.loose{position:relative}
-    header::after{content:"";position:absolute;left:0;right:0;top:100%;height:10px;background:linear-gradient(#fbfbfa,rgba(251,251,250,0));pointer-events:none}
+    /* (What goes under it fades away, over the room between it and an entry's first letters — not over the letters: 3 px
+       of them were washed out in the popup before anything was scrolled. The 11 px are the header's own, under the tabs.) */
+    header::after{content:"";position:absolute;left:0;right:0;top:100%;height:calc(var(--room) - 11px);background:linear-gradient(#fbfbfa,rgba(251,251,250,0));pointer-events:none}
     #tabs{padding:9px 0 11px}
     body.window #tabs{padding-top:12px}
     #row1{display:flex;flex-wrap:wrap;align-items:center;gap:2px 9px;min-height:28px}
-    #word{font:600 22px/1.25 ui-serif,"New York","Songti SC",serif;-webkit-user-select:text;overflow-wrap:anywhere;letter-spacing:.005em}
+    /* (Lines of whole pixels, here and in the row under it: what is under them stands on the screen's grid, the tabs'
+       names in the middle of their tabs whatever is over them.) */
+    #word{font:600 22px/28px ui-serif,"New York","Songti SC",serif;-webkit-user-select:text;overflow-wrap:anywhere;letter-spacing:.005em}
     /* A word too long for its line (large text, a narrow popup) breaks where its language hyphenates it, not anywhere;
        an expression wraps at its spaces. */
     #word.one{-webkit-hyphens:auto;hyphens:auto;-webkit-hyphenate-limit-before:3;-webkit-hyphenate-limit-after:3}
     body.popup #word{cursor:pointer}
-    body.window #word{font-size:30px}
-    /* (The phonetics, the speaker and the star: the ink of each in the middle of the word's lowercase letters. A word in
-       Chinese has none: the speaker is in the middle of its characters.) */
-    #speak{flex:none;width:17px;height:17px;color:var(--ink3);cursor:pointer;margin-top:5px}
-    #word.han~#speak{margin-top:3px}
+    body.window #word{font-size:30px;line-height:38px}
+    /* What stands beside the word stands in its middle, as the eye takes it: its lowercase letters' for "moon", its
+       capitals' for "NASA", its characters' for "苹果", between for "Paris" (`placeRow`). They were put by the lowercase
+       letters whatever the word was: the speaker 2.8 px low beside a word in capitals. */
+    #ipa,#speak,#star,#chip,#acts{position:relative}
+    #speak{flex:none;width:17px;height:17px;color:var(--ink3);cursor:pointer}
     #speak:hover{color:var(--ink)}
     #word:empty~#speak{display:none}
     body:not(.asks) header:has(#word:empty){display:none}
-    #star{flex:none;color:#d6a419;font-size:14px;margin-top:6px}
-    /* (A word or a phrase: its lowercase letters in the middle of the pill.) */
-    #chip{margin-left:auto;flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;font-size:12px;line-height:16px;color:var(--ink2);background:rgba(0,0,0,.055);border-radius:10px;padding:.5px 9px 3.5px;cursor:pointer;white-space:nowrap}
+    #star{flex:none;color:#d6a419;font-size:14px;line-height:20px}
+    /* (A word or a phrase: its own middle in the pill's: `placeRow`.) */
+    #chip{margin-left:auto;flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;font-size:12px;line-height:16px;color:var(--ink2);background:rgba(0,0,0,.055);border-radius:10px;padding:var(--drop,.5px) 9px calc(4px - var(--drop,.5px));cursor:pointer;white-space:nowrap}
     #chip:hover{background:rgba(0,0,0,.1);color:var(--ink)}
     #chip:empty{display:none}
     /* (As much room above the row — under the word, or its dotted line — as under it, to the tabs: 11 px.) */
-    #row2{display:flex;flex-wrap:wrap;gap:2px 10px;margin:3.5px 0 2px;font-size:13px;color:var(--ink2)}
+    #row2{display:flex;flex-wrap:wrap;gap:2px 10px;margin:3.5px 0 2px;font-size:13px;line-height:18px;color:var(--ink2)}
     body.window #row2{margin:1.5px 0 -1px}
-    #ipa{flex:none;font:14px/1.3 "Lucida Grande",-apple-system,sans-serif;color:var(--ink2);white-space:nowrap;margin-top:3px}
-    body.window #ipa{margin-top:4px}
+    #ipa{flex:none;font:14px/18px "Lucida Grande",-apple-system,sans-serif;color:var(--ink2);white-space:nowrap}
     #ipa:empty,#from:empty,#back:empty{display:none}
     /* A dictionary's own page (a conjugation table): the way back to the entry it was opened from. */
     #back{color:#2b63c6;cursor:pointer;-webkit-user-select:none}
@@ -64,6 +68,12 @@ enum Shell {
     #acts{display:none;margin-left:auto;flex:none;gap:6px;align-items:center}
     body.window #acts{display:inline-flex}
     #chip:not(:empty)~#acts{margin-left:0}
+    /* (On a line of their own — a narrow window, a long word —: as much over them, from the letters there, as under them,
+       to the tabs. The phonetics' letters stand nearer the edge of their line than the word's do.) */
+    #acts.low{margin-top:1.5px}
+    #acts.under{margin-top:5px}
+    #word.misspelt~#acts.low{margin-top:6px}
+    body.window #row1:has(#acts.low)+#row2{margin-top:7.5px}
     /* A label that begins with a capital — a button's, a tab's, a dictionary's on the cover — has its capitals in the
        middle of its box, as the system's own buttons have theirs, and so its sign (✦, ↗) on the same baseline. (With
        its lowercase letters there, as a word looked up has them, it stood 1–1.3 px high: its capital and its sign are
@@ -87,9 +97,11 @@ enum Shell {
     #word.misspelt{text-decoration:underline dotted #ff3b30;text-decoration-thickness:2px;text-underline-offset:.14em}
     #row1:has(#word.misspelt)+#row2{margin-top:8px}
     body.window #row1:has(#word.misspelt)+#row2{margin-top:7px}
+    body.window #row1:has(#word.misspelt):has(#acts.low)+#row2{margin-top:10.5px}
     #forms span.on,#forms span.on:hover{background:#2b63c6;color:#fff;cursor:default}
-    /* (The word's small letters in the middle of the pill: the font leaves more room under them than above.) */
-    #forms span,#also i{font-style:normal;font-size:12.5px;line-height:15px;color:#2b63c6;cursor:pointer;border-radius:8px;padding:0 6px 2.5px;background:rgba(43,99,198,.08)}
+    /* (The words of a row on one baseline, their pills at one height: the middle of all its words, taken together, in the
+       pills' — `placeRow`.) */
+    #forms span,#also i{font-style:normal;font-size:12.5px;line-height:15px;color:#2b63c6;cursor:pointer;border-radius:8px;padding:var(--drop,.5px) 6px calc(2.5px - var(--drop,.5px));background:rgba(43,99,198,.08)}
     #forms span:hover,#also i:hover{background:rgba(43,99,198,.16)}
     #chips{position:relative;display:inline-flex;flex-wrap:wrap;align-items:stretch;gap:8px 18px;max-width:100%;box-sizing:border-box}
     /* The dictionaries of one language: a word of two languages has two runs, each after its language (EN, FR) —
@@ -131,18 +143,27 @@ enum Shell {
     body.window h2,body.window #ai-body,body.window #empty{max-width:760px;box-sizing:border-box}
     /* (The header's rows end where the text under them does, 30 px in from those: in a wide window the buttons stay over the entry.) */
     body.window #row1,body.window #row2,body.window #chips{max-width:min(700px,100%);box-sizing:border-box}
-    #empty{padding:4px var(--pad) 16px;color:var(--ink2);font-size:14px}
+    #empty{padding:4px var(--pad) 15px;color:var(--ink2);font-size:14px}
     #ai{border-top:.5px solid var(--line)}
     /* No dictionary has the word: no tabs, so no room for them under the word. */
     header:has(#tabs[hidden])~#empty{padding-top:15px}
     main:empty+#ai{border-top:0}
+    /* (Under the dictionaries, or alone: as much room under its line, or the popup's field, and under its last line as
+       they have.) */
+    #ai h2{padding-top:calc(var(--room) - 4px)}
+    main:empty+#ai h2{padding-top:9px}
+    /* Over the entries, on a ground of its own: its text in the middle of it. (The light under the header is over the
+       ground's upper edge: a little more room there than under the last line.) */
     #ai.top{background:rgba(74,111,165,.045)}
+    #ai.top h2{padding-top:12px}
+    #ai.top #ai-body{padding-bottom:8px}
+    #ai.top #ai-body:empty{padding-bottom:2px}
     header:has(#word:empty)~#ai{border-top:0}
-    header:has(#word:empty)~#ai h2{padding-top:15px}
+    header:has(#word:empty)~#ai h2{padding-top:12px}
     body.window header:has(#word:empty)~#ai h2{padding-top:26px}
     #ai-body .meaning{font-size:16px}
     #ai h2{cursor:default}
-    #ai-body{padding:0 var(--pad) 14px;font-size:15px;line-height:1.6;-webkit-user-select:text;overflow-wrap:anywhere}
+    #ai-body{padding:0 var(--pad) calc(var(--room) - 6px);font-size:15px;line-height:1.6;-webkit-user-select:text;overflow-wrap:anywhere}
     #ai-body .k{display:block;font-size:12px;color:var(--ink3);margin:8px 0 1px}
     #ai-body .k:first-child{margin-top:0}
     #ai-body .ipa{color:var(--ink2);font-family:"Lucida Grande",-apple-system,sans-serif;font-size:13px;margin-left:6px}
@@ -202,6 +223,57 @@ enum Shell {
     };
     // The header's pronunciation for each language: the one of the dictionary being read is shown.
     let ipas = {};
+    \(letters)
+    // To the screen's pixel. (`devicePixelRatio`: with the page's zoom in it.)
+    const grid = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
+    const px = v => Math.round(v * 1000) / 1000 + 'px';
+    // What stands beside the word, in its middle (a phrase in two lines: between them): the phonetics and the star by
+    // their ink, the speaker. The buttons at the end of the row, and the pill of the phrase, are where most words have
+    // their middle — between a lowercase word's and a capital's —, whatever the word: they do not move from one word to the
+    // next. And the words in pills in theirs.
+    function placeRow() {
+      const word = $('word'), text = word.textContent, w = word.getBoundingClientRect();
+      if (text && w.height) {
+        const more = Math.max(0, w.height - parseFloat(getComputedStyle(word).lineHeight)) / 2;
+        setPen(getComputedStyle(word));
+        const [low, high] = letterMiddles(), line = grid(baselineOf(word)) + more;
+        const mine = line - wordMiddle(text, getComputedStyle(word)), most = line - (low + high) / 2;
+        // (The buttons on a line of their own, and whether the phonetics are on one between the word and them: settled first,
+        // the room it gives them moves what is placed below.)
+        const spot = id => { const e = $(id), q = e.getBoundingClientRect(), by = parseFloat(e.style.top) || 0; return q.height ? {top: q.top - by, bottom: q.bottom - by} : null; };
+        const acts = spot('acts'), alone = !!acts && acts.top >= w.bottom;
+        $('acts').classList.toggle('low', alone);
+        $('acts').classList.toggle('under', alone && ['ipa', 'speak', 'star'].map(spot).some(q => q && q.top >= w.bottom && q.bottom <= acts.top));
+        const put = (id, middle, inked) => {
+          const el = $(id), r = el.getBoundingClientRect(), was = parseFloat(el.style.top) || 0;
+          if (!r.height) return;
+          // (On a line of its own, under a long phrase: in the middle of that line.)
+          const beside = r.top - was < w.bottom && r.bottom - was > w.top;
+          const at = beside ? middle : (r.top + r.bottom) / 2 - was;
+          let move;
+          if (inked) {
+            setPen(getComputedStyle(el));
+            const m = pen.measureText(el.textContent), over = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+            move = grid(at + over) - (baselineOf(el) - was);
+          } else move = grid(at - r.height / 2 - .01) - (r.top - was);   // (between two pixels as near: the upper)
+          if (el.style.top !== px(move)) el.style.top = px(move);
+        };
+        put('ipa', mine, true); put('star', mine, true); put('speak', mine, false);
+        put('chip', most, false); put('acts', most, false);
+      }
+      const drop = (box, words) => {
+        words = words.filter(e => e.textContent);
+        if (!words.length || !words[0].getClientRects().length) return;
+        const r = words[0].getBoundingClientRect(), cs = getComputedStyle(words[0]), now = parseFloat(cs.paddingTop) || 0;
+        // (Of a pill of one line, however many the first one has.)
+        const room = now + (parseFloat(cs.paddingBottom) || 0), under = baselineOf(words[0]) - r.top - now - (parseFloat(cs.lineHeight) + room) / 2;
+        const m = words.reduce((a, e) => a + wordMiddle(e.textContent, getComputedStyle(e)), 0) / words.length;
+        box.style.setProperty('--drop', px(Math.min(Math.max(grid(m - under), 0), room)));
+      };
+      drop($('chip'), [$('chip')]);
+      drop($('forms'), [...$('forms').querySelectorAll('span')]);
+      drop($('also'), [...$('also').querySelectorAll('i')]);
+    }
     // The website of each language of the word's dictionaries (a word in two): the button follows the tab lit.
     let webs = {}, webFirst = null;
     // A word of two languages: each page's header (its headword, its note), and the language of the page the AI's card
@@ -223,6 +295,7 @@ enum Shell {
       w.textContent = h.headword;
       w.lang = lang;
       w.classList.toggle('one', !/\\s/.test(h.headword));
+      placeRow();
       const from = $('from');
       from.textContent = '';
       if (h.from && h.from.word) fromLine(from, h.from);
@@ -343,27 +416,27 @@ enum Shell {
             + (underTabs ? parseFloat(getComputedStyle($('tabs')).paddingBottom) : 0));
         } else if (here && here.first != null && before && before.last != null) {
           const h = parseFloat(fs[j - 1].style.height) || 0, ink = Math.max(before.last, before.guard || 0);
-          t = Math.round(want - (h - ink) - here.first);
+          t = grid(want - (h - ink) - here.first);
           // (Where the second entry is drawn up over the end of the first, each is cut halfway between their inks: neither
           // covers the other's letters, and what is clicked or read there is the entry seen there.)
           if (t < 0) {
             // (Rounded once, so that the two cuts add up to the overlap: no strip between them shows neither entry.)
-            const y = Math.round(Math.min(h, Math.max(h + t, ink + want / 2)));
+            const y = grid(Math.min(h, Math.max(h + t, ink + want / 2)));
             cut[j - 1][1] = h - y;
             cut[j][0] = y - (h + t);
           }
         }
-        t = Math.round(t);
-        f.style.marginTop = t ? t + 'px' : '';
+        t = grid(t);
+        f.style.marginTop = t ? px(t) : '';
       });
       fs.forEach((f, j) => {
-        const [a, z] = cut[j].map(v => Math.max(0, Math.round(v)));
-        const clip = a || z ? 'inset(' + a + 'px 0 ' + z + 'px 0)' : '';
+        const [a, z] = cut[j].map(v => Math.max(0, v));
+        const clip = a || z ? 'inset(' + px(a) + ' 0 ' + px(z) + ' 0)' : '';
         if (f.style.clipPath !== clip) f.style.clipPath = clip;
       });
       let d = 0;
-      if (b && b.last != null) d = Math.round(want - ((parseFloat(end.style.height) || 0) - Math.max(b.last, b.guard || 0)));
-      end.style.marginBottom = d ? d + 'px' : '';
+      if (b && b.last != null) d = grid(want - ((parseFloat(end.style.height) || 0) - Math.max(b.last, b.guard || 0)));
+      end.style.marginBottom = d ? px(d) : '';
     }
     // Several frames usually report within a few milliseconds: one resize for all of them.
     function reportHeightSoon() {
@@ -391,9 +464,11 @@ enum Shell {
       placeWhite(glide);
       const s = sections[i];
       if (!s) return;
-      $('ipa').textContent = ipas[s.lang || ''] || '';
+      const said = ipas[s.lang || ''] || '', other = $('ipa').textContent !== said;
+      if (other) $('ipa').textContent = said;
       setWeb(webs[s.lang || ''] || webFirst);
       showHead(s.lang || '');
+      if (other) placeRow();
       showCard(s.lang || '');
       post({type: 'lit', lang: s.lang || '', generation: gen});
     }
@@ -405,19 +480,23 @@ enum Shell {
       web.textContent = w ? (w.short || w.name) + ' ↗' : '';
       if (w) web.href = w.url; else web.removeAttribute('href');
     }
+    // (Edge by edge on the tab, on the screen's pixels: by whole points of the page, as `offsetTop` has them, it was a
+    // point low at a small text size.)
     function placeWhite(glide) {
       const b = $('lit'), t = $('chips').querySelectorAll('span')[lit];
       if (!b || !t) return;
+      const from = $('chips').getBoundingClientRect(), r = t.getBoundingClientRect();
+      const left = grid(r.left) - from.left, top = grid(r.top) - from.top;
       if (!glide) b.classList.add('still');
-      b.style.transform = 'translate(' + t.offsetLeft + 'px,' + t.offsetTop + 'px)';
-      b.style.width = t.offsetWidth + 'px';
-      b.style.height = t.offsetHeight + 'px';
+      b.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+      b.style.width = grid(r.right) - grid(r.left) + 'px';
+      b.style.height = grid(r.bottom) - grid(r.top) + 'px';
       if (!glide) { void b.offsetWidth; b.classList.remove('still'); }
     }
     // (The tabs laid out anew — a wider window, a larger text: the white is put where its tab now is.)
     new ResizeObserver(() => placeWhite(false)).observe($('chips'));
-    new ResizeObserver(fitHead).observe($('head'));
-    window.addEventListener('resize', fitHead);
+    new ResizeObserver(() => { fitHead(); placeRow(); }).observe($('head'));
+    window.addEventListener('resize', () => { fitHead(); placeRow(); placeWhite(false); });
     // (A wider window, a larger text: the looked-up place aimed at again, as the page is laid out anew — A11.)
     window.addEventListener('resize', () => requestAnimationFrame(() => { if (!readyTimer && aim < 0 && !turning) applyAnchor(); }));
     // The dictionary being read: the last whose top has come up under the tabs; at the very bottom, the last one.
@@ -538,7 +617,6 @@ enum Shell {
       $('word').classList.toggle('misspelt', !!d.misspelt);
       $('word').lang = d.language || '';
       $('word').classList.toggle('one', !/\\s/.test(d.headword));
-      $('word').classList.toggle('han', /[\\u3400-\\u9fff]/.test($('word').textContent));
       ipas = d.ipas || {};
       heads = d.heads || {}; headLang = null;
       $('also').hidden = false;
@@ -641,6 +719,7 @@ enum Shell {
       active = pageOf[start] || 0;
       pages.forEach((p, k) => p.classList.toggle('off', k !== active));
       light(start, false);
+      placeRow();
       if (place && place.held) following = false;
       // What is seen first (or what is laid out within 0.35 s), then the rest: that page's dictionaries down to the
       // one it opens at; the other pages after it is shown.
@@ -799,7 +878,7 @@ enum Shell {
       if (!body.firstChild) add('wait', a.wait || '');
     }
     window.ai = function(a) { setAI(a); reportHeightSoon(); };
-    window.setStar = function(on) { $('star').hidden = !on; };
+    window.setStar = function(on) { $('star').hidden = !on; if (on) placeRow(); };
     window.motScrollBy = function(dy) { window.scrollBy(0, dy); byHand(); };
     // ⌥↑ / ⌥↓ in the window: the dictionary before or after the one being read.
     window.motTab = function(dir) {
@@ -875,11 +954,72 @@ enum Shell {
     </script></body></html>
     """
 
+    /// How a word stands: in the page's own script and in every entry's.
+    private static let letters = """
+    // Where the eye takes a word's middle to be, over its baseline, as the app's own lists and fields have it (the rule is
+    // `WordMiddle`'s, in Swift): halfway up to the mean of its letters' tops, each letter's body counting by its width — a
+    // tail, an accent and an i's dot left out —, never under the middle of the lowercase letters nor over the capitals'; a
+    // Chinese character by its square.
+    const pen = document.createElement('canvas').getContext('2d');
+    const isHan = c => /[\\u2e80-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff00-\\uffef\\u{20000}-\\u{3ffff}]/u.test(c);
+    // (In the font of a style: its size, or 0 where the pen cannot take it.)
+    function setPen(cs, size) {
+      pen.font = '1px serif';
+      pen.font = cs.fontStyle + (/small-caps/.test(cs.fontVariantCaps) ? ' small-caps ' : ' ') + cs.fontWeight + ' ' + (size || cs.fontSize) + ' ' + cs.fontFamily;
+      return pen.font === '1px serif' ? 0 : parseFloat(cs.fontSize);
+    }
+    const rise = c => pen.measureText(c).actualBoundingBoxAscent;
+    // (A Chinese character's square by 中's: the system font's stands .35 of the size over the baseline, Songti's — a
+    // headword's — .31.)
+    function square() {
+      const m = pen.measureText('中');
+      return (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    }
+    function letterMiddles() { return [rise('x') / 2, rise('H') / 2, square()]; }
+    // How far a font reaches over and under its baseline, as its lines are laid out. (Asked at a large size: at the text's
+    // own the pen gives whole points, half a point off.)
+    const reaches = {};
+    function reach(cs) {
+      const k = [cs.fontStyle, cs.fontVariantCaps, cs.fontWeight, cs.fontFamily].join('/'), size = parseFloat(cs.fontSize);
+      if (!reaches[k]) {
+        if (!setPen(cs, '1000px')) return null;
+        const m = pen.measureText('x');
+        reaches[k] = [m.fontBoundingBoxAscent / 1000, m.fontBoundingBoxDescent / 1000];
+      }
+      return reaches[k].map(v => v * size);
+    }
+    function wordMiddle(text, cs) {
+      setPen(cs);
+      const [low, high, chinese] = letterMiddles();
+      let width = 0, tops = 0, han = false;
+      for (const c of text) {
+        const w = Math.max(pen.measureText(c).width, 1);
+        if (isHan(c)) { han = true; width += w; tops += w * 2 * chinese; continue; }
+        if (!/[\\p{L}\\p{N}]/u.test(c)) continue;
+        const b = c.normalize('NFD')[0];
+        width += w;
+        tops += w * Math.min(rise(b === 'i' ? '\\u0131' : b === 'j' ? '\\u0237' : b), 2.14 * high);
+      }
+      return Math.min(Math.max(width ? tops / width / 2 : low, low), han ? Math.max(high, chinese) : high);
+    }
+    // Where the baseline of an element's first line is, down from the page's top edge as it shows. (A mark of no size put
+    // before its text for a moment, and asked where it is: nothing is drawn meanwhile.)
+    function baselineOf(el) {
+      const mark = document.createElement('span');
+      mark.style.cssText = 'display:inline-block;width:0;height:0;margin:0;padding:0;border:0';
+      el.prepend(mark);
+      const y = mark.getBoundingClientRect().bottom;
+      mark.remove();
+      return y;
+    }
+    """
+
     /// Runs in every article iframe: reports its height to the shell, highlights the looked-up
     /// expression inside a longer entry, and tells the app which words a recording belongs to.
     static let frameScript = """
     (function(){
       if (window === window.top || !window.name || window.name.charAt(0) !== 'f') return;
+      \(letters)
       const params = new URLSearchParams(location.search);
       let last = -1;
       // No block of an entry scrolls up and down by itself: the page that holds the entries is what scrolls.
@@ -983,28 +1123,76 @@ enum Shell {
       // What is seen of a box the dictionary's style draws, top and bottom: its background, its picture, its shadow, its
       // side borders — all of it; a border along its top or bottom alone — that line. Null: nothing.
       const solid = new Set(['IMG', 'HR', 'svg', 'CANVAS', 'VIDEO', 'PICTURE', 'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'OBJECT', 'EMBED', 'IFRAME']);
+      // (A shadow nobody sees — a white card's, a few hundredths of black — is none.)
+      const shaded = v => v !== 'none' && (v.match(/(rgba?|color)\\([^)]*\\)/g) || [v]).some(seen);
       function paint(e, q) {
-        const cs = getComputedStyle(e), line = s => parseFloat(cs['border' + s + 'Width']) > 0 && seen(cs['border' + s + 'Color']);
-        const made = p => { const c = getComputedStyle(e, p).content; return c && c !== 'none' && c !== 'normal'; };
-        if (solid.has(e.tagName) || cs.backgroundImage !== 'none' || cs.boxShadow !== 'none' || seen(cs.backgroundColor)
-            || line('Left') || line('Right') || made('::before') || made('::after')) return {top: q.top, bottom: q.bottom};
+        const cs = getComputedStyle(e), lined = (c, s) => parseFloat(c['border' + s + 'Width']) > 0 && seen(c['border' + s + 'Color']);
+        const line = s => lined(cs, s);
+        if (solid.has(e.tagName) || cs.backgroundImage !== 'none' || shaded(cs.boxShadow) || seen(cs.backgroundColor)
+            || line('Left') || line('Right')) return {top: q.top, bottom: q.bottom};
         const t = line('Top'), b = line('Bottom');
-        if (!t && !b) return null;
-        return {top: t ? q.top : q.bottom - parseFloat(cs.borderBottomWidth), bottom: b ? q.bottom : q.top + parseFloat(cs.borderTopWidth)};
+        let out = t || b ? {top: t ? q.top : q.bottom - parseFloat(cs.borderBottomWidth), bottom: b ? q.bottom : q.top + parseFloat(cs.borderTopWidth)} : null;
+        // (What the style writes or draws before or after it: a text by its letters; a picture, a badge, as all of the box.)
+        for (const p of ['::before', '::after']) {
+          const c = getComputedStyle(e, p), what = c.content;
+          if (!what || what === 'none' || what === 'normal' || c.display === 'none' || c.visibility === 'hidden' || c.opacity === '0') continue;
+          let m = null;
+          const said = /^"((?:[^"\\\\]|\\\\.)*)"$/.exec(what);
+          if (!said || c.backgroundImage !== 'none' || shaded(c.boxShadow) || seen(c.backgroundColor)
+              || ['Top', 'Bottom', 'Left', 'Right'].some(s => lined(c, s))) m = {top: q.top, bottom: q.bottom};
+          else if (said[1].trim()) m = written(e, cs, c, said[1].replace(/\\\\(.)/g, '$1'), q, p === '::after');
+          if (m) out = out ? {top: Math.min(out.top, m.top), bottom: Math.max(out.bottom, m.bottom)} : m;
+        }
+        return out;
       }
-      // A text's ink: its font leaves room above and under its letters that is not seen.
-      const pen = document.createElement('canvas').getContext('2d');
-      function inked(n, r) {
+      // A text's ink: its font leaves room above and under its letters that is not seen. Of a text in several lines, the
+      // letters of its first line are what is seen first, those of its last what is seen last: found by halves, a text's
+      // rectangles coming line by line.
+      function cased(t, cs) {
+        return cs.textTransform === 'uppercase' ? t.toUpperCase() : cs.textTransform === 'lowercase' ? t.toLowerCase()
+          : cs.textTransform === 'capitalize' ? t.replace(/(^|\\s)\\S/g, c => c.toUpperCase()) : t;
+      }
+      const part = document.createRange();
+      function onLine(n, line, end) {
+        const t = n.nodeValue;
+        const all = (a, b) => {
+          part.setStart(n, a); part.setEnd(n, b);
+          for (const r of part.getClientRects()) if (r.width > 0 && (end ? (r.top + r.bottom) / 2 <= line.top : (r.top + r.bottom) / 2 >= line.bottom)) return false;
+          return true;
+        };
+        let lo = 0, hi = t.length;
+        while (lo < hi) {
+          const m = end ? (lo + hi) >> 1 : (lo + hi + 1) >> 1;
+          if (end) { if (all(m, t.length)) hi = m; else lo = m + 1; } else if (all(0, m)) lo = m; else hi = m - 1;
+        }
+        return (end ? t.slice(lo) : t.slice(0, lo)).replace(/^[\\udc00-\\udfff]|[\\ud800-\\udbff]$/g, '');
+      }
+      function inked(n, r, head, tail) {
         try {
-          const cs = getComputedStyle(n.parentElement), s = n.nodeValue.trim();
-          pen.font = '1px serif';
-          pen.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
-          if (pen.font === '1px serif') return r;
-          const a = pen.measureText(s.slice(0, 60)), z = pen.measureText(s.slice(-60)), h = r.bottom - r.top;
-          if (!(a.fontBoundingBoxAscent > 0) || !(z.fontBoundingBoxDescent >= 0)) return r;
-          return {top: r.top + Math.min(.4 * h, Math.max(0, a.fontBoundingBoxAscent - a.actualBoundingBoxAscent)),
-                  bottom: r.bottom - Math.min(.4 * h, Math.max(0, z.fontBoundingBoxDescent - z.actualBoundingBoxDescent))};
+          const cs = getComputedStyle(n.parentElement), h = r.bottom - r.top, far = reach(cs);
+          if (!far || !setPen(cs)) return r;
+          const one = head.top === tail.top, first = one ? n.nodeValue : onLine(n, head, false), last = one ? first : onLine(n, tail, true);
+          const a = pen.measureText(cased(first, cs).trim()), z = one ? a : pen.measureText(cased(last, cs).trim());
+          if (!(far[0] > 0) || !(far[1] >= 0)) return r;
+          return {top: r.top + Math.min(.4 * h, Math.max(0, far[0] - a.actualBoundingBoxAscent)),
+                  bottom: r.bottom - Math.min(.4 * h, Math.max(0, far[1] - z.actualBoundingBoxDescent))};
         } catch (_) { return r; }
+      }
+      // A text the style writes before or after an element: on the baseline of the element's first line, or of its last (an
+      // element in a line is as tall as its font; one that is a block has lines of its own height, in its padding).
+      function written(e, cs, c, text, q, end) {
+        try {
+          const far = reach(cs);
+          if (!far) return q;
+          const [up, down] = far;
+          let base;
+          const of = k => parseFloat(cs[k]) || 0, half = cs.display === 'inline' ? 0 : ((parseFloat(cs.lineHeight) || up + down) - up - down) / 2;
+          if (end) base = q.bottom - of('borderBottomWidth') - of('paddingBottom') - half - down;
+          else base = q.top + of('borderTopWidth') + of('paddingTop') + half + up;
+          if (!setPen(c)) return q;
+          const m = pen.measureText(cased(text, c).trim());
+          return {top: base - m.actualBoundingBoxAscent, bottom: base + m.actualBoundingBoxDescent};
+        } catch (_) { return q; }
       }
       // What is seen first and last of the entry: where its first line's ink begins, or a box drawn above or around it
       // (a band, buttons); where its last line's ink ends, and how far down a box drawn after it or around it goes.
@@ -1028,7 +1216,7 @@ enum Shell {
             if (v.length > 3 && parseFloat(v[3]) < .05) return null;
           }
           if (!drawn(n, r)) return null;
-          const k = n.nodeType === 3 ? inked(n, r) : r;
+          const k = n.nodeType === 3 ? inked(n, r, head, tail) : r;
           return {top: k.top, bottom: k.bottom, lineTop: head.top, firstLineEnd: head.bottom, lastLineTop: tail.top, lineBottom: tail.bottom};
         }
         // (Not into what is not shown: a part folded away, an element hidden.)
@@ -1100,9 +1288,50 @@ enum Shell {
         return out;
       }
       let lastLines = '';
+      // The band of a highlighted expression has as much over the words as under them: an inline box is as tall as its
+      // font, whose letters stand low in it. (What is moved is the shadow that rounds the band off, by no more than its
+      // width; an expression in several pieces is one band. Measured in one line: the mark put before its letters stayed at
+      // the end of the line above where the expression begins a line — the band was 3.6 px too high there.)
+      function level() {
+        const hits = [...document.querySelectorAll('.mot-hit')], text = hits.map(e => e.textContent).join(' ');
+        for (const e of hits) {
+          const cs = getComputedStyle(e), was = e.style.whiteSpace;
+          if (!setPen(cs)) continue;
+          const middle = wordMiddle(cased(text, cs), cs);
+          e.style.whiteSpace = 'nowrap';
+          const y = baselineOf(e), r = e.getClientRects()[0];
+          e.style.whiteSpace = was;
+          if (r) e.style.setProperty('--mot-low', Math.round(Math.min(Math.max(y - middle - (r.top + r.bottom) / 2, -2), 2) * 100) / 100 + 'px');
+        }
+      }
+      // A small box beside a headword, or in a band — Larousse's pronunciation and its number, a part of speech — has its
+      // middle at the word's, or the band's: on the word's baseline, its smaller text's box hung 1.5 to 3.5 px under them.
+      // The words of a band of one line stand in its middle too, as the eye takes them: their line has as much over it as
+      // under it, their letters stand 1 px low in it. (Not a box that went on to a line of its own.)
+      function abreast() {
+        const moves = [];
+        for (const e of document.querySelectorAll('.larousse-fc :is(.headword-line>.pronunciation,.headword>.homograph-number,:is(.subentry,.pos-heading)>:is(.grammar-label,.source-metadata,.subentry-headword,.subentry-qualifier))')) {
+          const p = e.parentElement, r = e.getBoundingClientRect(), b = p.getBoundingClientRect(), cs = getComputedStyle(e);
+          const word = p.matches('.headword') ? p : p.querySelector('.headword');
+          let to = null, at = (r.top + r.bottom) / 2;
+          if (word) {
+            const cs = getComputedStyle(word), own = [...word.childNodes].filter(n => n.className !== 'homograph-number').map(n => n.textContent).join('');
+            if (setPen(cs)) to = baselineOf(word) - wordMiddle(cased(own, cs), cs);
+          } else {
+            const ps = getComputedStyle(p), line = b.height - parseFloat(ps.paddingTop) - parseFloat(ps.paddingBottom);
+            if (line < 1.6 * parseFloat(ps.lineHeight)) to = (b.top + b.bottom) / 2;
+            if (to !== null && !e.matches('.grammar-label')) { if (setPen(cs)) at = baselineOf(e) - wordMiddle(cased(e.textContent, cs), cs); else to = null; }
+          }
+          // (Nothing to be level with — the band went on to a second line, in a window made narrow —: back where it was.)
+          const was = parseFloat(e.style.top) || 0, by = to === null ? 0 : to - at + was;
+          if (to !== null || was) moves.push([e, Math.abs(by) < r.height / 3 ? by : 0]);
+        }
+        for (const [e, by] of moves) { e.style.position = 'relative'; e.style.top = Math.round(by * 100) / 100 + 'px'; }
+      }
       function report() {
         const b = document.body; if (!b || !styled) return;
         settle();
+        try { level(); abreast(); } catch (e) {}
         const h = Math.ceil(Math.max(b.getBoundingClientRect().bottom + window.scrollY, 0));
         let l = {first: null, last: null, guard: 0};
         try { l = lines(); } catch (e) {}
@@ -1171,13 +1400,27 @@ enum Shell {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {acceptNode: n => {
           const p = n.parentNode && n.parentNode.nodeName;
           return p === 'SCRIPT' || p === 'STYLE' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT; }});
+        // (Two texts of different blocks, or with a line break between them, are not one word: a heading that ends in
+        // "up" and what follows it, which begins with "stop".)
+        const blocks = 'address,article,aside,blockquote,caption,center,dd,details,div,dl,dt,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,li,main,nav,ol,p,pre,section,summary,table,tbody,td,tfoot,th,thead,tr,ul';
+        let block = null;
+        const apart = (n, own) => {
+          if (own !== block) return true;
+          let p = n;
+          while (p !== own && !p.previousSibling) p = p.parentNode;
+          return p !== own && p.previousSibling.nodeName === 'BR';
+        };
         const nodes = []; let text = '';
         for (let n = walker.nextNode(); n && text.length < 400000; n = walker.nextNode()) {
+          const own = n.parentElement && n.parentElement.closest(blocks) || document.body;
+          if (nodes.length && apart(n, own)) text += '\\n';
+          block = own;
           const t = fold(n.nodeValue).replace(/\\s/g, ' ');
           if (t.length !== n.nodeValue.length) { nodes.push({node: n, start: text.length, same: false}); text += ' '.repeat(n.nodeValue.length); }
           else { nodes.push({node: n, start: text.length, same: true}); text += t; }
         }
         const isWord = c => /[a-z0-9\\u00c0-\\u024f]/i.test(c);
+        const holding = at => { let lo = 0, hi = nodes.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (nodes[m].start <= at) lo = m; else hi = m - 1; } return nodes[lo]; };
         for (const raw of list) {
           const q = fold(raw).replace(/\\s+/g, ' ').trim();
           if (q.length < 2) continue;
@@ -1185,6 +1428,9 @@ enum Shell {
           while ((at = text.indexOf(q, from)) >= 0) {
             const before = at > 0 ? text[at - 1] : ' ', after = at + q.length < text.length ? text[at + q.length] : ' ';
             if (!isWord(before) && !isWord(after)) break;
+            // (Or an element's whole text: the expression, and its part of speech right after it.)
+            const i = holding(at);
+            if (text.slice(i.start, i.start + i.node.nodeValue.length).trim() === q) break;
             from = at + 1;
           }
           if (at < 0) continue;
@@ -1310,7 +1556,7 @@ enum Shell {
               || m.getAttribute('src') !== failed[0] || m.getAttribute('srcset') !== failed[1] || !hiddenHere(m)) return;
           const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
           s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'currentColor');
-          s.setAttribute('style', 'width:1em;height:1em;vertical-align:-0.14em;color:#8e8e93');
+          s.setAttribute('style', 'width:1em;height:1em;vertical-align:-0.19em;color:#8e8e93');
           s.innerHTML = '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.47 4.47 0 0 0 2.5-4zM14 3.23v2.06a7 7 0 0 1 0 13.42v2.06A9 9 0 0 0 14 3.23z"/>';
           m.motSpeaker = s;
           m.after(s);

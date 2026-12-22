@@ -5,6 +5,12 @@ import MotKit
 final class PopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    /// The panel came or went, took the keyboard or gave it back (`PopupController.updateEscapeKey`).
+    var onState: (() -> Void)?
+    override func orderFrontRegardless() { super.orderFrontRegardless(); onState?() }
+    override func orderOut(_ sender: Any?) { super.orderOut(sender); onState?() }
+    override func becomeKey() { super.becomeKey(); onState?() }
+    override func resignKey() { super.resignKey(); onState?() }
 }
 
 /// The popup's search field: a click in it gives the popup the keyboard (without making Dico the active app).
@@ -71,6 +77,10 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// the line under it, so the bar stays apart, but not so far that the title floats).
     static let barHeight: CGFloat = 38
     static let barTop: CGFloat = 12
+    /// The bar as it is now: the quick lookup's field is as far from its box's top as from its sides (`quickInset`), with
+    /// an entry under it too — it stays where it is as the entry comes.
+    private var barTopNow: CGFloat { isQuick ? Self.quickInset : Self.barTop }
+    private var barHeightNow: CGFloat { Self.barHeight - Self.barTop + barTopNow }
     static let gap: CGFloat = 3
     /// The content's side margin: the headword lines up with the word on screen.
     static let inset: CGFloat = 20
@@ -96,6 +106,14 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var pendingOther: LookupResult?
     var onClose: (() -> Void)?
     var onShown: ((LookupResult, NSRect) -> Void)?
+    /// Esc was pressed while the popup was up without the keyboard (`updateEscapeKey`).
+    var onEscape: (() -> Void)?
+    /// Esc as a key of the system's, held for as long as the popup is up and the keyboard is another window's.
+    private var escapeKey: HotKey?
+    /// Whether the popup is in that state. (Tests: `takesEscape` off, the key itself is not taken from the user.)
+    private(set) var wantsEscape = false
+    var holdsEscape: Bool { escapeKey != nil }
+    var takesEscape = ProcessInfo.processInfo.environment["MOT_HOTKEY"] != "none" { didSet { wantsEscape = false; updateEscapeKey() } }
     /// Another language's page of the word shown was lit (the reader went to it).
     var onLitChanged: (() -> Void)?
     /// Looks up a cross-reference clicked inside the popup: what it leads to, and whether that is
@@ -140,6 +158,8 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// The bar's ends, on the page's margins (which follow the text size).
     private var barLeading: NSLayoutConstraint?
     private var barTrailing: NSLayoutConstraint?
+    private var barOver: NSLayoutConstraint?
+    private let bar = NSView()
     let aiButton = PillButton("✦ Ask AI")
     let webButton = PillButton("Webster ↗")
     let suggestions = SuggestionList()
@@ -163,19 +183,19 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     static let quickQueryKey = "quickQuery"
     private var quickTrailing: NSLayoutConstraint?
     /// The field alone: as far from the foot as from the top.
-    private var quickBarHeight: CGFloat { Self.barTop * 2 + PillButton.height }
+    private var quickBarHeight: CGFloat { Self.quickInset * 2 + PillButton.height }
     /// Nothing looked up in it yet (nor on its way): the field and its rows are all there is.
     var isQuickEmpty: Bool { isQuick && result == nil && pendingResult == nil }
     /// It still looks so: no entry in it yet (one may be on its way).
     private var isQuickBox: Bool { isQuick && result == nil }
     /// The box before a word is looked up: as wide as a menu.
     static let quickWidth: CGFloat = 320
-    /// The quick lookup's bar from its box's edges: its field is nearly as wide as the box, and what is under it begins
-    /// inside the field's end — its rows' words under the middle of the magnifying glass, an entry's headword under its
-    /// edge.
+    /// The one distance of the quick lookup's box: from its edges to its field, from the field down to the line under it,
+    /// from the line to the first row's highlight, from the last one's to the box's foot (`SuggestionList`). What is under
+    /// the field begins inside its end — the rows' words under the middle of the magnifying glass, an entry's headword
+    /// under its edge. (12 over the field, 10 under it, 6.5 under the line, 6 at the foot: neither the field was in the
+    /// middle between the box's top and the line, nor the line between the field and the row.)
     static let quickInset: CGFloat = 8
-    /// From the field down to the line over the rows.
-    static let quickListGap: CGFloat = 10
     /// What the box offers under its field while nothing is typed there, as the icon's menu does.
     enum QuickCommand: String, CaseIterable { case window = "Open Dictionary", settings = "Settings…", quit = "Quit Dico" }
     var onCommand: ((QuickCommand) -> Void)?
@@ -238,7 +258,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func layoutQuick(rows: [SuggestionList.Item], menu: Bool = false) {
         alignBar()
         let list = rows.isEmpty ? 0 : suggestions.height(of: rows, menu: menu)
-        let height = rows.isEmpty ? quickBarHeight : Self.barTop + PillButton.height + Self.quickListGap + list
+        let height = rows.isEmpty ? quickBarHeight : quickBarHeight + list
         panel.setFrame(frame(height: height, in: screen(for: anchor).visibleFrame, keepTop: true), display: true)
         effect.layoutSubtreeIfNeeded()
         suggestions.frame = NSRect(x: 0, y: 0, width: effect.bounds.width, height: list)
@@ -288,10 +308,40 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
     /// The page under the bar, across the popup.
     private func fitPage() {
-        article.webView.frame = NSRect(x: 0, y: 0, width: effect.bounds.width, height: max(0, effect.bounds.height - Self.barHeight))
+        article.webView.frame = NSRect(x: 0, y: 0, width: effect.bounds.width, height: max(0, effect.bounds.height - barHeightNow))
     }
 
     var isVisible: Bool { panel.isVisible }
+
+    /// Esc closes the popup over a word, which has not the keyboard: the app in front has, and had the key too — the
+    /// popup went (any key typed elsewhere closes it) and the window behind it did what it does on Esc: closed its own
+    /// sheet, left full screen, stopped what it was doing. While the popup is up without the keyboard the key is the
+    /// system's, handed to Dico alone; with the keyboard (clicked in, typed in, the quick lookup) the key reaches the
+    /// popup as any other, and closes its list of words first. Let go the moment the popup goes, by whichever way
+    /// (`PopupPanel.onState`): held a moment longer it would be taken from every app. (And let go for an app that has
+    /// stopped answering: `HotKeyWatch`.)
+    private func updateEscapeKey() {
+        let wanted = panel.isVisible && !panel.isKeyWindow
+        guard wanted != wantsEscape else { return }
+        wantsEscape = wanted
+        escapeKey?.unregister()
+        escapeKey = nil
+        guard wanted, takesEscape else { return }
+        escapeKey = HotKey.escape { [weak self] in self?.escapePressed() }
+        // (Given back for an app that did not answer: taken again now that it does, the popup still up.)
+        escapeKey?.onLetGo = { [weak self] in
+            guard let self else { return }
+            self.escapeKey = nil
+            self.wantsEscape = false
+            self.updateEscapeKey()
+        }
+    }
+
+    /// The system handed Esc over. (The popup gone all the same: the key is let go at least.)
+    func escapePressed() {
+        guard panel.isVisible, !panel.isKeyWindow else { updateEscapeKey(); return }
+        if let onEscape { onEscape() } else { close() }
+    }
     /// On its way: asked for, its page still being laid out, nothing on the screen yet.
     var isPending: Bool { pendingResult != nil && !panel.isVisible }
     /// What the popup shows, or is about to show once its page is laid out.
@@ -317,6 +367,10 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         panel.animationBehavior = .none
         panel.appearance = NSAppearance(named: .aqua)
         panel.delegate = self
+        panel.onState = { [weak self] in self?.updateEscapeKey() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateEscapeKey() }
+        }
 
         effect.material = .popover
         effect.state = .active
@@ -371,7 +425,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     /// The search field, and beside it GPT and the website, along the top.
     private func buildBar() {
-        let bar = NSView(frame: NSRect(x: 0, y: effect.bounds.height - Self.barHeight, width: effect.bounds.width, height: Self.barHeight))
+        bar.frame = NSRect(x: 0, y: effect.bounds.height - Self.barHeight, width: effect.bounds.width, height: Self.barHeight)
         bar.autoresizingMask = [.width, .minYMargin]
         effect.addSubview(bar)
         searchField.placeholderString = "Search"
@@ -401,13 +455,15 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // lines end. One height, one gap.
         let leading = searchCapsule.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: Self.inset)
         let trailing = webButton.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -Self.inset)
+        let top = searchCapsule.topAnchor.constraint(equalTo: bar.topAnchor, constant: Self.barTop)
         barLeading = leading
         barTrailing = trailing
+        barOver = top
         // (The quick lookup with nothing looked up yet: the field alone, across the bar.)
         quickTrailing = searchCapsule.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -Self.inset)
         NSLayoutConstraint.activate([
             leading, trailing,
-            searchCapsule.topAnchor.constraint(equalTo: bar.topAnchor, constant: Self.barTop),
+            top,
             aiButton.leadingAnchor.constraint(equalTo: searchCapsule.trailingAnchor, constant: 8),
             aiButton.centerYAnchor.constraint(equalTo: searchCapsule.centerYAnchor),
             webButton.leadingAnchor.constraint(equalTo: aiButton.trailingAnchor, constant: 8),
@@ -416,13 +472,15 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         alignBar()
     }
 
-    /// The bar's ends where the page's margins are at the text size chosen; the quick lookup's nearer its box's edges
-    /// (`quickInset`), its rows as wide as its field and their words under its magnifying glass.
+    /// The bar's ends where the page's margins are at the text size chosen; the quick lookup's nearer its box's edges and
+    /// its top (`quickInset`), its rows as wide as its field and their words under its magnifying glass.
     private func alignBar() {
         let margin = Self.inset * article.textScale
         let ends = isQuick ? Self.quickInset : margin
         barLeading?.constant = ends
         barTrailing?.constant = -ends
+        barOver?.constant = barTopNow
+        bar.frame = NSRect(x: 0, y: effect.bounds.height - barHeightNow, width: effect.bounds.width, height: barHeightNow)
         quickTrailing?.constant = -ends
         suggestions.margin = isQuick ? Self.quickInset + SearchCapsule.rowsInset : margin
         suggestions.ends = ends
@@ -472,8 +530,8 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func ask() {
         if let item = chosenRow {
             if !isQuickEmpty { hideSuggestions() }
-            searchField.stringValue = item.word
-            if let editor = searchField.currentEditor() { editor.string = item.word; editor.selectAll(nil) }
+            searchField.put(item.word, completing: true)
+            searchField.currentEditor()?.selectAll(nil)
             searchedAtEdit = fieldEdits
             onAskTyped?(item.word, language(of: item))
         } else if let text = typedAhead {
@@ -664,8 +722,8 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             return
         }
         if !isQuickEmpty { hideSuggestions() }
-        searchField.stringValue = word
-        if let editor = searchField.currentEditor() { editor.string = word; editor.selectAll(nil) }
+        searchField.put(word, completing: true)
+        searchField.currentEditor()?.selectAll(nil)
         searchedAtEdit = fieldEdits
         onSearch?(word, language(of: item))
     }
@@ -676,6 +734,13 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // (As typed: the caret after it, nothing selected.)
         searchField.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
         fieldChanged()
+    }
+    /// Tests: text typed through the field's own editor, as the keys type it — over what is selected there, a letter
+    /// at a time. (A test's window never has the keys: a key posted to it goes nowhere.)
+    func debugInsert(_ text: String) {
+        if searchField.currentEditor() == nil { panel.makeFirstResponder(searchField) }
+        guard let editor = searchField.currentEditor() as? NSTextView else { return }
+        for c in text { editor.insertText(String(c), replacementRange: editor.selectedRange()) }
     }
     var debugIcon: Bool { searchCapsule.showsIcon }
     /// Tests: where the field begins and ends, where its magnifying glass and its text begin, and where the list's
@@ -944,7 +1009,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     /// The most the popup shows of a page at `anchor`: the page is shown once that much is laid out.
-    private func fillHeight(at anchor: CGRect) -> CGFloat { maxHeight(in: screen(for: anchor).visibleFrame) - Self.barHeight }
+    private func fillHeight(at anchor: CGRect) -> CGFloat { maxHeight(in: screen(for: anchor).visibleFrame) - barHeightNow }
 
     private func present(contentHeight: CGFloat) {
         guard let r = pendingResult else { return }
@@ -959,14 +1024,14 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let vf = screen(for: anchor).visibleFrame
         let below = anchor.minY - Self.gap - vf.minY - 4
         let above = vf.maxY - anchor.maxY - Self.gap - 4
-        let wanted = min(contentHeight + Self.barHeight, maxHeight(in: vf))
+        let wanted = min(contentHeight + barHeightNow, maxHeight(in: vf))
         endFade()
         if !samePlace { placedBelow = wanted <= below || below >= above }
-        let height = max(40 + Self.barHeight, min(wanted, placedBelow ? below : above))
+        let height = max(40 + barHeightNow, min(wanted, placedBelow ? below : above))
         // What was looked up stands in the search field — selected, where it was just typed, for the next word.
         let looked = r.asWritten ?? (r.query.isEmpty ? r.headword : r.query)
         if panel.isKeyWindow, let editor = searchField.currentEditor() {
-            if editor.string != looked { editor.string = looked }
+            if editor.string != looked { searchField.put(looked) }
             editor.selectAll(nil)
         } else {
             if searchField.currentEditor() != nil { panel.makeFirstResponder(nil) }
@@ -998,7 +1063,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         guard panel.isVisible, pendingResult == nil, !isQuickEmpty else { return }
         let vf = screen(for: anchor).visibleFrame
         let room = placedBelow ? anchor.minY - Self.gap - vf.minY - 4 : vf.maxY - anchor.maxY - Self.gap - 4
-        let height = max(40 + Self.barHeight, min(contentHeight + Self.barHeight, maxHeight(in: vf), room))
+        let height = max(40 + barHeightNow, min(contentHeight + barHeightNow, maxHeight(in: vf), room))
         guard force || abs(height - panel.frame.height) >= 1 else { return }
         panel.setFrame(frame(height: height, in: vf, keepTop: true), display: true)
         panel.invalidateShadow()

@@ -1,4 +1,5 @@
 import AppKit
+import MotKit
 import MotCore
 
 /// A small light-grey pill on the popup's bar ("✦ Ask AI", "Webster ↗"): darker under the pointer, darker still while
@@ -170,14 +171,16 @@ final class SearchCapsule: NSView {
     override func cursorUpdate(with event: NSEvent) { NSCursor.iBeam.set() }
 }
 
-/// One line of a list's row, set on a baseline: of a word, the lowercase letters (the font's x-height) in the middle of
-/// the row; of a label, its capitals. (Text set in the middle of its line's height, ascender to descender, sat 1–1.5 pt
-/// low beside its row's middle: most of a dictionary's words are lowercase.) Cut at the end with "…" where it is wider
-/// than its room — not after a part of speech, without what it says.
+/// One line of a list's row, set on a baseline, on the screen's pixel grid: of a word, its own middle in the middle of the
+/// row; of a label, its capitals'. (Text set in the middle of its line's height, ascender to descender, sat 1–1.5 pt low
+/// beside its row's middle.) Cut at the end with "…" where it is wider than its room — not after a part of speech,
+/// without what it says.
 enum RowText {
-    /// The baseline that puts the font's lowercase letters in the middle at `middle`, on the screen's pixel grid.
-    static func baseline(middle: CGFloat, font: NSFont, scale: CGFloat) -> CGFloat {
-        ((middle + font.xHeight / 2) * scale).rounded() / scale
+    /// The baseline that puts this very word's own middle at `middle` (`WordMiddle`): a row's word, which may be
+    /// anything — "moon" by its lowercase letters, "NASA", "1984" and "苹果" by their whole height, "Paris" between. (By
+    /// its lowercase letters whatever it was, a word in capitals, figures or Chinese stood 1.3 pt high in its lit row.)
+    static func baseline(of word: String, middle: CGFloat, font: NSFont, scale: CGFloat) -> CGFloat {
+        ((middle + WordMiddle.height(of: word, font: font)) * scale).rounded() / scale
     }
 
     /// The baseline that puts the font's capitals in the middle at `middle`: of a label that begins with one — a pill's, a
@@ -253,9 +256,13 @@ final class SuggestionList: NSView {
     private var hovered: Int? { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var area: NSTrackingArea?
     var onPick: ((Item) -> Void)?
-    /// What a row says after its word, small and grey (`Glosses`): nil, nothing (or not known yet: the list is drawn
-    /// again when it is).
+    /// What a row says after its word, small and grey (`Glosses`): "" for nothing; nil where that is not known yet (the
+    /// list is drawn again when it is).
     var gloss: ((Item) -> String?)?
+    /// The rows drawn while it was not known yet what their words mean, the word at its place over it: should there be
+    /// nothing to say after all, it stays there as long as the list has it. (It dropped 9 pt, to the middle of its row.)
+    private var waited: Set<String> = []
+    private static func name(_ item: Item) -> String { item.word + "\u{1}" + (item.language ?? "") }
     /// A menu's rows: no card of its own, a hairline above them across the box; each as wide as the field over them.
     var flat = false {
         didSet {
@@ -280,9 +287,12 @@ final class SuggestionList: NSView {
     private var columns: (side: CGFloat, text: CGFloat, trail: CGFloat, radius: CGFloat) {
         flat ? (ends, margin, SearchCapsule.textInset, 6) : (4, 4 + 8, 8, 5)
     }
-    /// Above the first row and under the last (a flat list's hairline is in the first).
-    private var above: CGFloat { flat ? 7 : 4 }
-    private var below: CGFloat { flat ? 6 : 4 }
+    /// Above the first row and under the last: a flat list's hairline and, from it to the row, what there is over it to the
+    /// field (`PopupController.quickInset`); as much under the last row.
+    private var above: CGFloat { flat ? hairline + PopupController.quickInset : 4 }
+    private var below: CGFloat { flat ? PopupController.quickInset : 4 }
+    /// One device pixel, whatever the screen's scale.
+    private var hairline: CGFloat { 1 / (window?.backingScaleFactor ?? 2) }
     private func height(of item: Item, menu: Bool) -> CGFloat { item.header || menu ? Self.rowHeight : Self.wordRowHeight }
     /// How tall it is with those rows.
     func height(of items: [Item], menu: Bool = false) -> CGFloat {
@@ -324,6 +334,7 @@ final class SuggestionList: NSView {
     func set(_ items: [Item], menu: Bool = false) {
         self.items = items
         self.ownRows = menu
+        waited.formIntersection(items.map(Self.name))
         selected = nil
         hovered = nil
         isHidden = items.isEmpty
@@ -356,9 +367,8 @@ final class SuggestionList: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if flat {
-            // (One device pixel, whatever the screen's scale.)
             NSColor(white: 0, alpha: 0.1).setFill()
-            NSRect(x: 0, y: 0, width: bounds.width, height: 1 / (window?.backingScaleFactor ?? 2)).fill()
+            NSRect(x: 0, y: 0, width: bounds.width, height: hairline).fill()
         } else {
             let card = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 8, yRadius: 8)
             NSColor.white.setFill()
@@ -381,7 +391,7 @@ final class SuggestionList: NSView {
             if item.header {
                 let f = NSFont.systemFont(ofSize: 11, weight: .medium)
                 RowText.draw(NSAttributedString(string: item.word, attributes: [.font: f, .foregroundColor: NSColor.tertiaryLabelColor]),
-                             x: c.text, baseline: RowText.baseline(middle: r.midY, font: f, scale: scale), width: room)
+                             x: c.text, baseline: RowText.capitals(middle: r.midY, font: f, scale: scale), width: room)
                 continue
             }
             // (The box's own rows: a line each, as a menu's.)
@@ -403,24 +413,31 @@ final class SuggestionList: NSView {
                 s.append(NSAttributedString(string: mark, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold), .kern: 0.8,
                                                                        .foregroundColor: Self.markColor]))
             }
-            let line = Self.baselines(in: r, scale: scale)
-            RowText.draw(s, x: c.text, baseline: line.word, width: room)
+            let line = Self.baselines(in: r, word: item.word, scale: scale)
+            let meaning = gloss?(item)
+            // (A word known from the start to have nothing under it stands alone, in the row's middle.)
+            if meaning == nil { waited.insert(Self.name(item)) }
+            let alone = meaning?.isEmpty == true && !waited.contains(Self.name(item))
+            RowText.draw(s, x: c.text, baseline: alone ? RowText.baseline(of: item.word, middle: r.midY, font: font, scale: scale) : line.word, width: room)
             // What it means, under it from where it begins.
-            if let g = gloss?(item), !g.isEmpty {
+            if let g = meaning, !g.isEmpty {
                 RowText.draw(NSAttributedString(string: g, attributes: [.font: Self.glossFont, .foregroundColor: NSColor.secondaryLabelColor]),
                              x: c.text, baseline: line.gloss, width: room)
             }
         }
     }
 
-    /// A word's row: its two lines as one block in the row's middle, on the screen's pixel grid — from the top of the
-    /// word's lowercase letters (its x-height) to the foot of the gloss's Chinese, a tenth of its size under its baseline
-    /// (measured: a point at 11) — the gloss a line of the word's font under the word. (A row with no gloss keeps its word
-    /// where it is: a gloss read late does not move it.)
-    static func baselines(in r: NSRect, scale: CGFloat) -> (word: CGFloat, gloss: CGFloat) {
+    /// A word's row: its two lines as one block in the row's middle, on the screen's pixel grid — from the top of this
+    /// very word (`WordMiddle.top`: its lowercase letters' for "moon", its capitals' for "NASA", its square's for "苹果",
+    /// between for "Paris") to the foot of the gloss's Chinese, a tenth of its size under its baseline (measured: a point
+    /// at 11) — the gloss a line of the word's font under the word. (From the top of its lowercase letters whatever it
+    /// was, a word in capitals had 5 pt over it and 7.5 under its gloss. A row whose gloss is not read yet has its word
+    /// where it will be: a gloss read late does not move it — nor does what the gloss says.)
+    static func baselines(in r: NSRect, word: String, scale: CGFloat) -> (word: CGFloat, gloss: CGFloat) {
         let drop = ((wordFont.ascender - wordFont.descender + wordFont.leading) * scale).rounded() / scale
-        let block = wordFont.xHeight + drop + glossFont.pointSize * 0.09
-        let word = ((r.midY - block / 2 + wordFont.xHeight) * scale).rounded() / scale
+        let top = WordMiddle.top(of: word, font: wordFont)
+        let block = top + drop + glossFont.pointSize * 0.09
+        let word = ((r.midY - block / 2 + top) * scale).rounded() / scale
         return (word, word + drop)
     }
 

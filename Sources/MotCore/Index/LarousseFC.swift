@@ -24,7 +24,13 @@ public enum LarousseFC {
     /// the bold row of a part of speech. A conjugation model's page shows without its page name
     /// ("动词变位表:17 manger": the word is in Dico's header, the model in the page's first lines) and
     /// without its way back to the book's contents; its spellings beside their sounds (`conjugationTidied`).
+    /// Its tinted labels — the pronunciation, "n. f.", "syn. …" — have as much over their letters as under them, and so
+    /// has an example beside its bar: a line is as tall as its font, whose lowercase letters stand low in it.
     public static let css = ".larousse-fc div.pos-heading{display:block;font-weight:400;color:inherit;font-size:inherit}"
+        + ".larousse-fc div.pronunciation{line-height:1.49;padding-bottom:.21em}"
+        + ".larousse-fc span.grammar-label{line-height:1.24;padding-bottom:.21em}"
+        + ".larousse-fc span.lexical-relation{padding:0 .25em .15em}"
+        + ".larousse-fc div.example{padding-bottom:.15em;margin-bottom:.21rem}"
         + ".larousse-fc.conjugation>.guide-title,.larousse-fc.conjugation>.guide-back{display:none}"
         + ".larousse-fc .tense-block.mot-pairs{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;column-gap:1rem;align-content:start}"
         + ".larousse-fc .mot-pairs>div{line-height:1.42}"

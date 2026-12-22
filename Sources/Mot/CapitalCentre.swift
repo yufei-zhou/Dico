@@ -10,8 +10,17 @@ enum CapitalCentre {
     /// How far under a box's middle a text's baseline is, its capitals in the middle of the box: to the pixel.
     static func baseline(_ font: NSFont, scale: CGFloat = 2) -> CGFloat { (font.capHeight / 2 * scale).rounded() / scale }
 
-    /// How much lower than the system puts it a push button's title is drawn.
-    static let buttonDrop: CGFloat = 0.5
+    /// How much lower than the system puts it a push button's title is drawn: its capitals are in the middle then — and so
+    /// are the keys' symbols, which are as tall. Symbols that are not ("⌃" alone, at a capital's top: 2.2 pt high in its
+    /// field) are put there by their ink.
+    static func buttonDrop(_ text: String, font: NSFont, scale: CGFloat = 2) -> CGFloat {
+        let drop: CGFloat = 0.5
+        guard !text.isEmpty, !text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { return drop }
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        guard !ink.isEmpty, !ink.isInfinite, !ink.isNull else { return drop }
+        return drop + ((ink.midY - font.capHeight / 2) * scale).rounded() / scale
+    }
 
     /// A label as a picture, its capitals in the middle of the picture: a segmented control puts a picture in its
     /// middle, and a label not. A template — drawn in the control's own colours, as its labels are.
@@ -65,6 +74,6 @@ extension NSButton {
         style.lineBreakMode = .byTruncatingTail
         attributedTitle = NSAttributedString(string: text, attributes: [
             .font: font ?? .systemFont(ofSize: 13), .foregroundColor: NSColor.controlTextColor, .paragraphStyle: style,
-            .baselineOffset: -CapitalCentre.buttonDrop])
+            .baselineOffset: -CapitalCentre.buttonDrop(text, font: font ?? .systemFont(ofSize: 13))])
     }
 }

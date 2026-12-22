@@ -324,6 +324,10 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
         scaleStep = s
         UserDefaults.standard.set(s, forKey: scaleKey)
         webView.pageZoom = textScale
+        // (WebKit: the size changed while nothing showed the page, the first entry put in it after that divided every place
+        // it told by the new size once more — it was taken for shorter than it is, and cut through its last lines. Not
+        // where the page has run a script since.)
+        webView.evaluateJavaScript("0", completionHandler: nil)
         onScaleChange?(textScale)
     }
 

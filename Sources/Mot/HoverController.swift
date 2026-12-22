@@ -150,6 +150,13 @@ final class HoverController {
         }
         popup.onClose = forget
         popup.onEntryGone = forget
+        // (Esc over the popup of a word: a key typed elsewhere as far as a press under way goes — it is no lookup's.)
+        popup.onEscape = { [weak self] in
+            guard let self else { return }
+            for i in self.taps.indices { self.taps[i].disturbed() }
+            if self.heldSince != nil { self.interrupted = true }
+            self.popup.close()
+        }
         NotificationCenter.default.addObserver(forName: Library.chineseIndexesChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.chineseIndexesChanged() }
         }
@@ -168,7 +175,8 @@ final class HoverController {
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.popup.close() }
+                // (Not a test's popup: whoever is at the Mac meanwhile switches apps as they please.)
+                MainActor.assumeIsolated { if self?.ignoresRealInput != true { self?.popup.close() } }
             }
         }
     }

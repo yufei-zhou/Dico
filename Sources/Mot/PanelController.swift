@@ -403,6 +403,8 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 17, weight: .regular)
         field.placeholderString = "Search"
+        // (Its capital in the middle of the caret beside it.)
+        field.placeholderCentring = .capitals
         field.delegate = self
         field.cell?.isScrollable = true
         field.cell?.wraps = false
@@ -516,17 +518,18 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
             progress.trailingAnchor.constraint(equalTo: rule.trailingAnchor),
             progress.centerYAnchor.constraint(equalTo: rule.centerYAnchor),
             modeBar.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: Self.textInset),
-            modeBar.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 9),
+            // (Its capitals in the middle between the line and the first row's highlight.)
+            modeBar.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 9.5),
             orderButton.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -16),
             orderButton.firstBaselineAnchor.constraint(equalTo: recentButton.firstBaselineAnchor),
             orderButton.leadingAnchor.constraint(greaterThanOrEqualTo: modeBar.trailingAnchor, constant: Self.orderGap),
             listTop,
             listScroll.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
             listScroll.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            listScroll.bottomAnchor.constraint(equalTo: settingsButton.topAnchor, constant: -6),
-            // (The gear is 4.5 pt inside its button.)
+            // (The gear is 4.5 pt inside its button, and in the middle of what is under the list.)
+            listScroll.bottomAnchor.constraint(equalTo: settingsButton.topAnchor, constant: -8),
             settingsButton.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: Self.textInset - 4.5),
-            settingsButton.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -10),
+            settingsButton.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -8),
             settingsButton.widthAnchor.constraint(equalToConstant: 24),
             settingsButton.heightAnchor.constraint(equalToConstant: 24),
             web.leadingAnchor.constraint(equalTo: contentPane.leadingAnchor),
@@ -680,13 +683,14 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
          "headword": article.currentResult?.headword ?? "", "history": trail.map(\.word), "importing": importing,
          "importFailures": lastImportFailures, "starred": words.starred.prefix(10).map(\.word),
          "fieldSelection": field.currentEditor().map { [$0.selectedRange.location, $0.selectedRange.length] } ?? [],
+         "field": debugField,
          "gists": rows.indices.prefix(14).compactMap { i in rows[i].word.flatMap { w in
              (rowMatch[i].flatMap { gists[Self.gistName($0)] }.flatMap { $0 == "\u{0}" ? nil : $0 }
                 ?? glosses.known(w, language: rowLanguage[i])).flatMap { $0.isEmpty ? nil : w + "：" + $0 } } },
          "related": rows.indices.filter { rowMatch[$0]?.exact == false }.compactMap { rows[$0].word },
          "rowList": rows.prefix(40).map { r -> String in if case .header(let t) = r { return "# " + t } else { return r.word ?? "" } },
          "languages": rows.indices.prefix(14).map { rowLanguage[$0] ?? "" },
-         "rowTexts": rows.indices.prefix(14).map { i in rowText(i).string + (rowGloss(i).isEmpty ? "" : "   " + rowGloss(i)) },
+         "rowTexts": rows.indices.prefix(14).map { i in rowText(i, baseline: Self.starMiddle).string + (rowGloss(i).isEmpty ? "" : "   " + rowGloss(i)) },
          "layout": debugLayout]
     }
 
@@ -743,6 +747,15 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
 
     /// Tests: text typed into the search field ("" empties it), and the selection moved in the list as ↓ ↑ move it.
     func debugType(_ text: String) { field.stringValue = text; fieldChanged(byTyping: true) }
+    /// Tests: text typed through the search field's own editor, as the keys type it — over what is selected there, a
+    /// letter at a time.
+    func debugInsert(_ text: String) {
+        if field.currentEditor() == nil { panel.makeFirstResponder(field) }
+        guard let editor = field.currentEditor() as? NSTextView else { return }
+        for c in text { editor.insertText(String(c), replacementRange: editor.selectedRange()) }
+    }
+    /// Tests: how much higher than its line the search field's text is drawn, and whether the field is being edited.
+    var debugField: [String: Any] { ["raise": field.raise, "middle": field.middle, "editing": field.currentEditor() != nil, "text": field.stringValue] }
     func debugMove(_ delta: Int) { moveSelection(delta) }
     /// Tests: Return in the search field (a test instance is not the key window: a key posted to it goes nowhere).
     func debugReturn() { _ = control(field, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))) }
@@ -785,7 +798,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     /// - Parameter language: the language the word is read in where it comes from (the popup's page lit): its page opens in it.
     func show(query: String?, takeFocus: Bool = true, language: String? = nil) {
         let wasAway = !panel.isVisible
-        if wasAway { placeOnScreen() }
+        if wasAway { placeOnScreen(); field.settle() }
         // (The dictionaries changed while it was away: what it showed is made again from them — unless made anew here.)
         let outdated = pageOutdated && restored && query == nil, outdatedAt = outdatedPlace
         pageOutdated = false
@@ -1932,9 +1945,20 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         let header: Bool
         if row < rows.count, case .header = rows[row] { header = true } else { header = false }
         let scale = tableView.window?.backingScaleFactor ?? 2
-        cell.show(rowText(row), gloss: rowGloss(row), header: header,
-                  baseline: header ? Self.titleBaseline : RowText.baseline(middle: 0, font: Self.body, scale: scale))
+        let word = row < rows.count ? rows[row].word ?? "" : ""
+        let baseline = header ? Self.titleBaseline : Self.rowBaseline(of: word, scale: scale)
+        cell.show(rowText(row, baseline: baseline), gloss: rowGloss(row), header: header, baseline: baseline)
         return cell
+    }
+
+    /// How far a row's baseline is under its middle: halfway between where its word alone would have it (`WordMiddle`) and
+    /// where what it means would, which is Chinese in nearly every row — by the word alone, so that a gloss read late
+    /// moves nothing. Two heights are all it comes to, a pixel apart: 4 pt for "moon", "yoga" and "Paris", 4.5 for
+    /// "hello", "NASA", "1984" and "苹果"; neither the word nor its gloss is more than 0.4 pt off the middle of the lit
+    /// row. (By the font's lowercase letters whatever the word was, "NASA" stood 1.3 pt high in it, and every gloss 0.8.)
+    static func rowBaseline(of word: String, scale: CGFloat) -> CGFloat {
+        let middle = (WordMiddle.height(of: word, font: body) + WordMiddle.chineseHeight(ListCell.glossFont)) / 2
+        return (middle * scale).rounded() / scale
     }
 
     /// How much taller the search field is than its own height, over it and under it: room for its letters, drawn
@@ -1942,7 +1966,10 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     static let fieldRoom: CGFloat = 4
 
     /// A row's word: 13.5 pt.
-    private static let body = NSFont.systemFont(ofSize: 13.5)
+    static let body = NSFont.systemFont(ofSize: 13.5)
+    /// A saved word's star, and how far over its baseline its middle is (a star's ink, its points: 3.8 pt; on the grid).
+    private static let starFont = NSFont.systemFont(ofSize: 10)
+    static let starMiddle: CGFloat = 4
     private static let titleFont = NSFont.systemFont(ofSize: 11, weight: .medium)
     /// How far over a group's title's row's bottom its baseline is: where it was, its line 6 pt over it.
     private static let titleBaseline: CGFloat = {
@@ -1960,8 +1987,9 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         return (rowMatch[row].flatMap({ gist(for: $0) }) ?? gist(for: word, language: rowLanguage[row])) ?? ""
     }
 
-    /// What a row of the list says, as it says it: its word (what it means apart: `rowGloss`).
-    private func rowText(_ row: Int) -> NSAttributedString {
+    /// What a row of the list says, as it says it: its word (what it means apart: `rowGloss`), on a baseline so far under
+    /// the row's middle.
+    private func rowText(_ row: Int, baseline: CGFloat) -> NSAttributedString {
         let body = Self.body
         let a = NSMutableAttributedString()
         switch rows[row] {
@@ -1982,7 +2010,9 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
                                                                        .kern: 0.8, .foregroundColor: Self.markColor]))
             }
             if listMode == .recent || !typed.isEmpty, rowStarred(word, row) {
-                a.append(NSAttributedString(string: "  ★", attributes: [.foregroundColor: NSColor.tertiaryLabelColor, .font: NSFont.systemFont(ofSize: 10)]))
+                // (In the row's middle, whatever its word's baseline: the stars of a list are at one height.)
+                a.append(NSAttributedString(string: "  ★", attributes: [.foregroundColor: NSColor.tertiaryLabelColor, .font: Self.starFont,
+                                                                       .baselineOffset: baseline - Self.starMiddle]))
             }
         }
         // An attributed string wraps unless its own paragraph style says otherwise.

@@ -1,34 +1,40 @@
 import AppKit
+import MotKit
 
 /// Where a one-line field's text is in the middle of its box: its line — what the selection's band and the caret
 /// fill — in the middle, as the system's own fields have it, and its letters alone drawn higher than their line: so far
-/// that its lowercase letters are in the middle (`RowText`), or its capitals where it holds a label (a dictionary's
-/// name, a placeholder), or, where it holds Chinese, its characters. (A field moved
-/// up to put its lowercase letters in the middle moved its line with them: the selection's blue sat 1.5 pt high in the
-/// search field's capsule. And Chinese typed there sat 1–1.5 pt high: its characters are as tall as capitals.)
+/// that the word's middle as the eye takes it (`WordMiddle`: its lowercase letters, its capitals where it is all
+/// capitals or figures, its characters where it is Chinese, in between where it is mixed) is in the middle, or its
+/// capitals where it holds a label (a dictionary's name, a placeholder). (A field moved up to put its lowercase letters
+/// in the middle moved its line with them: the selection's blue sat 1.5 pt high in the search field's capsule. And a
+/// word put by its lowercase letters whatever it held stood 1.2 pt high when it was "HIPSTER" — 2.2 pt under the top of
+/// the band of what is selected and 4.5 over its foot.)
 enum CentredLine {
     /// The height of the font's line: what the field editor lays out, selects and puts its caret in.
     static func height(_ font: NSFont) -> CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
 
-    /// What of a text is in the middle: the lowercase letters of a word, or the capitals of a label that begins with one.
-    enum Letters { case lowercase, capitals }
+    /// What a text is: a word looked up — its own middle in the middle (`WordMiddle`) —, or a label that begins with a
+    /// capital: its capitals.
+    enum Letters { case word, capitals }
 
-    /// How much higher than its line the text is drawn: to the screen's pixel.
-    static func raise(_ text: String, font: NSFont, scale: CGFloat, centring letters: Letters = .lowercase) -> CGFloat {
+    /// How far over its baseline the middle of a text is taken to be.
+    static func middle(of text: String, font: NSFont, centring letters: Letters = .word) -> CGFloat {
+        switch letters {
+        case .word: return WordMiddle.height(of: text, font: font)
+        case .capitals: return WordMiddle.containsCJK(text) ? WordMiddle.chineseHeight(font) : font.capHeight / 2
+        }
+    }
+
+    /// How much higher than its line a text is drawn whose middle is so far over its baseline: to the screen's pixel.
+    static func raise(middle: CGFloat, font: NSFont, scale: CGFloat) -> CGFloat {
         let m = NSLayoutManager()
         let height = m.defaultLineHeight(for: font), baseline = m.defaultBaselineOffset(for: font)
-        // (A Chinese character's middle, its ink's top to bottom, is 0.355 of the size over the baseline: PingFang,
-        // which the system font falls back on for it, at 13 and 17 pt.)
-        let middle = containsCJK(text) ? 0.355 * font.pointSize : (letters == .capitals ? font.capHeight : font.xHeight) / 2
         return ((baseline - middle - height / 2) * scale).rounded() / scale
     }
 
-    static func containsCJK(_ s: String) -> Bool {
-        s.unicodeScalars.contains { c in
-            let v = c.value
-            return (0x2E80...0x9FFF).contains(v) || (0xAC00...0xD7AF).contains(v) || (0xF900...0xFAFF).contains(v)
-                || (0xFF00...0xFFEF).contains(v) || (0x20000...0x3FFFF).contains(v)
-        }
+    /// How much higher than its line the text is drawn: to the screen's pixel.
+    static func raise(_ text: String, font: NSFont, scale: CGFloat, centring letters: Letters = .word) -> CGFloat {
+        raise(middle: middle(of: text, font: font, centring: letters), font: font, scale: scale)
     }
 }
 
@@ -41,17 +47,107 @@ class CentredTextField: NSTextField {
     }
 
     /// What it holds: words looked up, or a label (a dictionary's name).
-    var centring = CentredLine.Letters.lowercase { didSet { if centring != oldValue { setPlaceholder(); needsDisplay = true } } }
+    var centring = CentredLine.Letters.word { didSet { if centring != oldValue { held = nil; setPlaceholder(); raiseChanged() } } }
     /// Its placeholder begins with a capital ("Search"): in a box of its own (the popup's capsule) that is in the middle.
-    /// Elsewhere it stands where a word typed will.
-    var placeholderCentring = CentredLine.Letters.lowercase { didSet { if placeholderCentring != oldValue { setPlaceholder() } } }
+    /// Elsewhere it stands where a word typed will: a lowercase letter's place.
+    var placeholderCentring = CentredLine.Letters.word { didSet { if placeholderCentring != oldValue { setPlaceholder() } } }
     private var placeholder: String?
+
+    // MARK: What stands in the middle
+
+    /// A letter it shows never moves: it stays at the height it came at, whatever comes after it. A text that comes
+    /// whole — set by the app, pasted — is in the middle by all its letters from the start. What is typed stands by its
+    /// first letter (`WordMiddle.typedHeight`), and stays there as more is typed, when all of it is selected, looked up,
+    /// completed from the list or left: this is the middle it has been given, nil a text's own. (It settled by all its
+    /// letters then, half a point up or down for one word in three, a point for "NASA" typed in the window. The system's
+    /// own fields have one height for every word, too: a lowercase one stands 1.5 pt low in them.) What was typed comes
+    /// to its own middle when it comes anew: with another word, or once the field is shown again (`settle`).
+    private var held: CGFloat?
+    private var measured: (text: String, font: NSFont, letters: CentredLine.Letters, middle: CGFloat)?
+
+    private var textFont: NSFont { font ?? .systemFont(ofSize: 13) }
+    private var scale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
+    /// What it says now: in its editor, while it is typed in.
+    private var shown: String { currentEditor()?.string ?? cell?.stringValue ?? "" }
+
+    /// How far over its baseline the middle of its text is taken to be, as it is drawn now.
+    var middle: CGFloat {
+        if let held { return held }
+        let text = shown, font = textFont
+        if let m = measured, m.text == text, m.font == font, m.letters == centring { return m.middle }
+        let middle = CentredLine.middle(of: text, font: font, centring: centring)
+        measured = (text, font, centring, middle)
+        return middle
+    }
+    /// How much higher than its line its text is drawn: to the pixel.
+    var raise: CGFloat { shown.isEmpty ? 0 : CentredLine.raise(middle: middle, font: textFont, scale: scale) }
+
+    /// On the screen: what it shows is seen.
+    var isShown: Bool { window?.isVisible ?? false }
+
+    /// Out of sight, what was typed in it comes to its own middle, by all its letters: so it stands when the field is
+    /// shown again.
+    func settle() {
+        guard held != nil, !isShown else { return }
+        let before = raise
+        held = nil
+        if raise != before { raiseChanged() }
+    }
+
+    override var stringValue: String {
+        get { super.stringValue }
+        set { put(newValue) }
+    }
+
+    /// The app has it say `text` — in its editor too, while it is typed in. Another text stands by all its letters; what
+    /// was typed, put again (looked up: "aller!" without its mark), stays where it is — and so does the word of the list
+    /// chosen for it, where some of its letters are there already (`completing`: "al", then "aller").
+    func put(_ text: String, completing: Bool = false) {
+        let old = Self.word(shown), new = Self.word(text)
+        held = isShown && !new.isEmpty && (old == new || completing && Self.stays(old, in: new)) ? middle : nil
+        super.stringValue = text
+        if let editor = currentEditor(), editor.string != text { editor.string = text }
+        raiseChanged()
+    }
+    /// What is looked up of a text: nothing of what stands round its letters, one space between them.
+    private static func word(_ s: String) -> String {
+        let bare = s.trimmingCharacters(in: .alphanumerics.inverted)
+        return (bare.isEmpty ? s : bare).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+    /// A letter of the one is in its place in the other, whatever its accent ("etre", "être"; "paris", "Paris").
+    private static func stays(_ a: String, in b: String) -> Bool {
+        zip(a, b).contains { !$0.isWhitespace && String($0).compare(String($1), options: .diacriticInsensitive) == .orderedSame }
+    }
+
+    /// Its editor is about to change what it says: typed, pasted, cut, an input method's text (`composing`: letters on
+    /// their way to characters, written anew whole at each key).
+    fileprivate func typing(over range: NSRange, of old: String, with new: String, composing: Bool) {
+        let before = raise
+        let rest = (old as NSString).replacingCharacters(in: range, with: ""), text = (old as NSString).replacingCharacters(in: range, with: new)
+        let was = Self.word(old), now = Self.word(text)
+        defer { if raise != before { raiseChanged() } }
+        // (A label's capitals whatever is typed; nothing left: the next letter begins a text.)
+        guard centring == .word, !text.isEmpty else { held = nil; return }
+        if !rest.allSatisfy(\.isWhitespace) || !now.isEmpty && now == was || composing && Self.stays(was, in: now) {
+            // Some of what it shows is still there, or is written again as it was ("p", "pi", "pin"): it stays.
+            if held == nil { held = CentredLine.middle(of: old, font: textFont, centring: centring) }
+        } else {
+            // A text begins: a letter says where it is to stand (or the characters chosen for some); more than a letter
+            // at once, a paste, is a text whole.
+            held = new.count == 1 || composing ? WordMiddle.typedHeight(of: text, font: textFont) : nil
+        }
+    }
+
+    private func raiseChanged() {
+        needsDisplay = true
+        (currentEditor() as? RaisedTextView)?.raiseChanged()
+    }
     /// Set as high as it is to be drawn: the field editor draws it too, while nothing is typed.
     override var placeholderString: String? {
         get { placeholder }
         set { placeholder = newValue; setPlaceholder() }
     }
-    override var font: NSFont? { didSet { setPlaceholder() } }
+    override var font: NSFont? { didSet { held = nil; setPlaceholder() } }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); setPlaceholder() }
 
     // (Laid out again while it is typed in — narrower or wider, as the window's sidebar is dragged — the system puts
@@ -75,10 +171,12 @@ class CentredTextField: NSTextField {
         line.maximumLineHeight = line.minimumLineHeight
         line.alignment = alignment
         line.lineBreakMode = .byTruncatingTail
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        // (Where a word typed will stand: its first letter's place, a lowercase letter's.)
+        let middle = placeholderCentring == .capitals ? CentredLine.middle(of: placeholder, font: font, centring: .capitals)
+            : WordMiddle.containsCJK(placeholder) ? WordMiddle.chineseHeight(font) : font.xHeight / 2
         placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .font: font, .foregroundColor: NSColor.placeholderTextColor, .paragraphStyle: line,
-            .baselineOffset: CentredLine.raise(placeholder, font: font, scale: scale, centring: placeholderCentring)])
+            .baselineOffset: CentredLine.raise(middle: middle, font: font, scale: scale)])
     }
 }
 
@@ -94,7 +192,6 @@ final class CentredTextFieldCell: NSTextFieldCell {
     override func fieldEditor(for controlView: NSView) -> NSTextView? { editor }
 
     private func scale(_ v: NSView) -> CGFloat { v.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
-    private func letters(_ v: NSView) -> CentredLine.Letters { (v as? CentredTextField)?.centring ?? .lowercase }
 
     /// The frame to hand the system for `rect`: its line in the middle of `rect`, on the pixel grid.
     private func frame(centring rect: NSRect, in v: NSView) -> NSRect {
@@ -112,14 +209,14 @@ final class CentredTextFieldCell: NSTextFieldCell {
     }
 
     override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
-        (textObj as? RaisedTextView)?.base = (font, scale(controlView), letters(controlView))
+        (textObj as? RaisedTextView)?.field = controlView as? CentredTextField
         super.select(withFrame: editorFrame(centring: rect, in: controlView), in: controlView,
                      editor: textObj, delegate: delegate, start: selStart, length: selLength)
         makeRoom(in: textObj)
     }
 
     override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
-        (textObj as? RaisedTextView)?.base = (font, scale(controlView), letters(controlView))
+        (textObj as? RaisedTextView)?.field = controlView as? CentredTextField
         super.edit(withFrame: editorFrame(centring: rect, in: controlView), in: controlView,
                    editor: textObj, delegate: delegate, event: event)
         makeRoom(in: textObj)
@@ -157,18 +254,44 @@ final class CentredTextFieldCell: NSTextFieldCell {
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
         // (A placeholder is set as high as it is drawn: `CentredTextField`.)
         let text = stringValue
-        let raise = text.isEmpty ? 0 : CentredLine.raise(text, font: font ?? .systemFont(ofSize: 13), scale: scale(controlView), centring: letters(controlView))
+        let field = controlView as? CentredTextField
+        let raise = text.isEmpty ? 0 : field?.raise ?? CentredLine.raise(text, font: font ?? .systemFont(ofSize: 13), scale: scale(controlView))
         super.drawInterior(withFrame: frame(centring: cellFrame, in: controlView).offsetBy(dx: 0, dy: controlView.isFlipped ? -raise : raise),
                            in: controlView)
     }
 }
 
 /// The field editor of a `CentredTextFieldCell`: set up as the window's own is, and its text drawn higher than its line
-/// by what it holds, as the cell draws it (`RaisedTextLayoutFragment`) — its selection and caret where its line is.
+/// by as much as the field says (`CentredTextField.raise`), as the cell draws it (`RaisedTextLayoutFragment`) — its
+/// selection and caret where its line is.
 final class RaisedTextView: NSTextView, NSTextLayoutManagerDelegate {
-    /// The field's font, the screen's scale and what of its text is in the middle, while it edits a field. (Its text's own
-    /// font is another where the system font has no glyph: PingFang's for Chinese.)
-    var base: (font: NSFont?, scale: CGFloat, centring: CentredLine.Letters) = (nil, 2, .lowercase)
+    /// The field it edits.
+    weak var field: CentredTextField?
+    var raise: CGFloat { field?.raise ?? 0 }
+
+    /// The field puts its text higher or lower than it was: laid out and drawn again.
+    func raiseChanged() {
+        if let m = textLayoutManager { m.invalidateLayout(for: m.documentRange) }
+        needsDisplay = true
+    }
+
+    /// (Before the text changes: where it will stand is decided by what is typed over what — `CentredTextField`.)
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
+        if let replacementString, affectedCharRange.location != NSNotFound, NSMaxRange(affectedCharRange) <= (string as NSString).length {
+            field?.typing(over: affectedCharRange, of: string, with: replacementString, composing: composing || hasMarkedText())
+        }
+        return true
+    }
+
+    /// An input method puts what was chosen in the place of its letters: they are no longer marked as its own by the time
+    /// `shouldChangeText` is asked. ("NASA" typed in a Chinese one and left as it is with ↩ was taken for a paste.)
+    private var composing = false
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        composing = hasMarkedText()
+        defer { composing = false }
+        super.insertText(string, replacementRange: replacementRange)
+    }
 
     static func make() -> RaisedTextView {
         let v = RaisedTextView(usingTextLayoutManager: true)
@@ -200,13 +323,10 @@ final class RaisedTextView: NSTextView, NSTextLayoutManagerDelegate {
     }
 }
 
-/// The line of a `RaisedTextView`: drawn higher by what it says (`CentredLine`), with room made over it for that.
+/// The line of a `RaisedTextView`: drawn higher by as much as its field says (`CentredTextField.raise`), with room made
+/// over it for that.
 final class RaisedTextLayoutFragment: NSTextLayoutFragment {
-    private var raise: CGFloat {
-        guard let view = textLayoutManager?.textContainer?.textView as? RaisedTextView,
-              let text = (textElement as? NSTextParagraph)?.attributedString.string else { return 0 }
-        return CentredLine.raise(text, font: view.base.font ?? view.font ?? .systemFont(ofSize: 13), scale: view.base.scale, centring: view.base.centring)
-    }
+    private var raise: CGFloat { (textLayoutManager?.textContainer?.textView as? RaisedTextView)?.raise ?? 0 }
     override var renderingSurfaceBounds: CGRect {
         // (Where it is drawn, and where it would have been: drawn lower — a negative raise —, its foot was cut off.)
         let b = super.renderingSurfaceBounds

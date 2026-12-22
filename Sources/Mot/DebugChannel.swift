@@ -126,6 +126,32 @@ final class DebugChannel {
         write("panel.json", state)
     }
 
+    /// Where every view of a window is, from the top left of what is in it, with its text and the text's baseline: what a
+    /// picture of the window is measured against (scripts/e2e/centring).
+    private func boxes(_ window: NSWindow) {
+        guard let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        var out: [[String: Any]] = []
+        func walk(_ v: NSView, _ depth: Int) {
+            guard !v.isHidden else { return }
+            let r = v.convert(v.bounds, to: content), top = content.isFlipped ? r.minY : content.bounds.height - r.maxY
+            var d: [String: Any] = ["class": String(describing: type(of: v)), "x": r.minX, "y": top, "w": r.width, "h": r.height, "depth": depth]
+            if let g = v as? NSSegmentedControl {
+                d["text"] = (0..<g.segmentCount).map { g.name(ofSegment: $0) }.joined(separator: "|")
+                d["size"] = g.font?.pointSize ?? 0
+            } else if v is NSTextField || v is NSButton, let c = v as? NSControl {
+                d["text"] = (v as? NSButton)?.title ?? c.stringValue
+                d["size"] = c.font?.pointSize ?? 0
+                d["baseline"] = top + c.firstBaselineOffsetFromTop
+            }
+            if let l = v as? SuggestionList { d["rows"] = l.debugRows; d["words"] = l.items.map { $0.word } }
+            out.append(d)
+            for c in v.subviews { walk(c, depth + 1) }
+        }
+        walk(content, 0)
+        write("boxes.json", ["boxes": out, "width": content.bounds.width, "height": content.bounds.height, "time": Date().timeIntervalSince1970])
+    }
+
     /// Renders a window into a PNG without screen recording: native views through cacheDisplay,
     /// web views through takeSnapshot, over a light backdrop standing in for the desktop.
     private func snapshot(_ window: NSWindow, name: String) {
@@ -332,6 +358,13 @@ final class DebugChannel {
             NotificationCenter.default.post(name: ArticleView.textScaleRequest, object: nil, userInfo: ["mode": a[0], "step": step])
         case "close":
             app.popup.close()
+        case "escape":    // escape — Esc as the system hands it over while the popup is up without the keyboard; escape take|leave — whether the key is really taken; escape free → escape.json
+            if parts.count > 1, parts[1] == "free" {
+                write("escape.json", ["free": HotKey.escapeIsFree, "holds": app.popup.holdsEscape, "stalls": HotKey.stalls, "time": Date().timeIntervalSince1970])
+            } else if parts.count > 1 { app.popup.takesEscape = parts[1] == "take" } else { app.popup.escapePressed() }
+        case "hang":      // hang <seconds> — the main thread answers nothing for that long → hang.json: what it finds when it is back, before anything else runs
+            Thread.sleep(forTimeInterval: parts.count > 1 ? Double(parts[1]) ?? 0 : 0)
+            write("hang.json", ["free": HotKey.escapeIsFree, "holds": app.popup.holdsEscape, "stalls": HotKey.stalls, "time": Date().timeIntervalSince1970])
         case "wedge":     // wedge [off] — as if a recognition were staying out (the app then starts afresh once none of its windows is open)
             OCRCapture.pretendWedged(parts.count < 2 || parts[1] != "off")
         case "stall":     // stall <seconds> — as if a capture had been out for that long without coming back
@@ -450,6 +483,7 @@ final class DebugChannel {
                                       "axFrame": [f.minX, ScreenGeometry.primaryHeight - f.maxY, f.width, f.height],
                                       "headword": app.popup.result?.headword ?? "", "search": app.popup.searchField.stringValue,
                                       "editing": app.popup.searchField.currentEditor() != nil, "endEditings": app.popup.debugEndEditings,
+                                      "raise": app.popup.searchField.raise, "middle": app.popup.searchField.middle,
                                       "responder": app.popup.panel.firstResponder.map { String(describing: type(of: $0)) } ?? "",
                                       "forms": app.popup.result?.otherForms ?? [], "query": app.popup.result?.query ?? "",
                                       "language": app.popup.result?.language ?? "", "litLanguage": app.popup.article.litLanguage ?? "",
@@ -462,7 +496,8 @@ final class DebugChannel {
                                       "fading": app.popup.isFading, "web": app.popup.webButton.title, "aiTip": app.popup.aiButton.toolTip ?? "",
                                       "ahead": app.popup.typedAhead ?? "", "webURL": app.popup.webLink()?.url.absoluteString ?? "",
                                       "pillsHovered": [app.popup.aiButton.debugHovering, app.popup.webButton.debugHovering],
-                                      "aiDimmed": app.popup.aiButton.dimmed, "time": Date().timeIntervalSince1970])
+                                      "aiDimmed": app.popup.aiButton.dimmed, "wantsEscape": app.popup.wantsEscape,
+                                      "holdsEscape": app.popup.holdsEscape, "time": Date().timeIntervalSince1970])
         case "quick":        // quick [x y w h] — the quick lookup opened (or closed), under the icon or the place given (Cocoa coordinates)
             let n = (parts.count > 1 ? parts[1] : "").split(separator: " ").compactMap { Double($0) }
             app.toggleQuick(at: n.count == 4 ? CGRect(x: n[0], y: n[1], width: n[2], height: n[3]) : nil)
@@ -483,6 +518,11 @@ final class DebugChannel {
         case "popuptype":    // popuptype <text> — typed into the popup's search field (without ↩): the list of words follows
             app.popup.debugType(parts.count > 1 ? String(parts[1]) : "")
             writeSuggestions()
+        case "popupinsert":  // popupinsert <text> — typed through the popup's search field's own editor, a letter at a time
+            app.popup.debugInsert(parts.count > 1 ? String(parts[1]) : "")
+            writeSuggestions()
+        case "panelinsert":  // panelinsert <text> — the same in the dictionary window's search field
+            app.panel?.debugInsert(parts.count > 1 ? String(parts[1]) : "")
         case "popupfieldkey": // popupfieldkey down|up|enter|esc|focus|refocus — a key in the popup's search field (focus: the
                               // field given the keyboard as the quick box does when it opens; refocus: as it once did)
             app.popup.debugKey(parts.count > 1 ? String(parts[1]) : "")
@@ -606,6 +646,10 @@ final class DebugChannel {
             let a = (parts.count > 1 ? parts[1] : "popup").split(separator: " ").map(String.init)
             let w: NSWindow? = a.first == "panel" ? app.panel?.panel : a.first == "settings" ? app.panel?.settings.window : app.popup.panel
             if let w { realShot(w, on: a.last != "off") }
+        case "boxes":     // boxes popup|panel|settings → boxes.json (where every view of that window is, and what it says)
+            let name = parts.count > 1 ? parts[1] : "popup"
+            let w: NSWindow? = name == "panel" ? app.panel?.panel : name == "settings" ? app.panel?.settings.window : app.popup.panel
+            if let w { boxes(w) }
         case "scanwindow": scanWindow(parts.count > 1 ? parts[1] : "")
         case "shotwindow": shotWindow(parts.count > 1 ? parts[1] : "")
         case "selectword": selectWord(parts.count > 1 ? parts[1] : "")

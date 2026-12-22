@@ -275,44 +275,57 @@ final class TriggerField: NSButton {
     }
 }
 
-/// A rounded group of settings, one row each, with hairlines between the rows (as System Settings has them).
+/// A group of settings: rows in a white card with a line around it and a hairline between two rows. The lines take room
+/// of their own — a point around the card, a pixel between two rows — so that what is seen of every row, from line to
+/// line, is the row itself, and what is in the row's middle is in the middle of it. (The hairline was drawn over the
+/// foot of the row above it and the card's line over the first and the last row: what was in a middle row stood a
+/// quarter of a point low, in the last one half a point.)
 final class SettingsCard: NSView {
     static let inset: CGFloat = 14
+    /// The card's own line.
+    static let edge: CGFloat = 1
     private let rows: [NSView]
+    private var gaps: [NSLayoutConstraint] = []
 
     init(_ rows: [NSView]) {
         self.rows = rows
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         var above = topAnchor
-        for r in rows {
+        for (i, r) in rows.enumerated() {
             r.translatesAutoresizingMaskIntoConstraints = false
             addSubview(r)
+            let top = r.topAnchor.constraint(equalTo: above, constant: i == 0 ? Self.edge : pixel)
+            if i > 0 { gaps.append(top) }
             NSLayoutConstraint.activate([r.leadingAnchor.constraint(equalTo: leadingAnchor),
-                                         r.trailingAnchor.constraint(equalTo: trailingAnchor),
-                                         r.topAnchor.constraint(equalTo: above)])
+                                         r.trailingAnchor.constraint(equalTo: trailingAnchor), top])
             above = r.bottomAnchor
         }
-        bottomAnchor.constraint(equalTo: above).isActive = true
+        bottomAnchor.constraint(equalTo: above, constant: Self.edge).isActive = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// One pixel of the screen it is on.
+    private var pixel: CGFloat { 1 / max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2) }
+
     override func layout() { super.layout(); needsDisplay = true }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); fitGaps() }
+    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); fitGaps() }
+    private func fitGaps() { for g in gaps where g.constant != pixel { g.constant = pixel } }
 
     override func draw(_ dirtyRect: NSRect) {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: Self.edge / 2, dy: Self.edge / 2), xRadius: 9, yRadius: 9)
         (dark ? NSColor(white: 1, alpha: 0.045) : NSColor.white).setFill()
         shape.fill()
         (dark ? NSColor(white: 1, alpha: 0.08) : NSColor(white: 0, alpha: 0.075)).setStroke()
-        shape.lineWidth = 1
+        shape.lineWidth = Self.edge
         shape.stroke()
-        // One pixel between two rows (the view is not flipped: a row's lower edge is its minY).
-        let pixel = 1 / max(1, window?.backingScaleFactor ?? 2)
+        // Between two rows (the view is not flipped: a row's lower edge is its minY).
         NSColor.separatorColor.setFill()
         for r in rows.dropLast() {
-            NSRect(x: Self.inset, y: r.frame.minY, width: bounds.width - 2 * Self.inset, height: pixel).fill()
+            NSRect(x: Self.inset, y: r.frame.minY - pixel, width: bounds.width - 2 * Self.inset, height: pixel).fill()
         }
     }
 }
@@ -426,10 +439,9 @@ final class SettingsController: NSObject, NSWindowDelegate {
             label.font = .systemFont(ofSize: 13)
             label.translatesAutoresizingMaskIntoConstraints = false
             v.addSubview(label)
-            // (Its capitals in the row's middle, where its control is — and what a button or a choice says, with them:
-            // `CapitalCentre`. A field's text stays where the system puts it, for the caret's sake: its label is on
-            // that baseline — as all were before macOS 27, the two stood a point apart otherwise.)
-            let says = control is NSTextField || !CapitalCentre.applies && (control is NSButton || control is NSSegmentedControl)
+            // (Its capitals in the row's middle, where its control is — and what a button, a choice or the key's field
+            // says, with them: `CapitalCentre`. Before macOS 27, on the control's own baseline, where that is.)
+            let says = !CapitalCentre.applies && (control is NSTextField || control is NSButton || control is NSSegmentedControl)
             c += [label.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: SettingsCard.inset),
                   says ? label.firstBaselineAnchor.constraint(equalTo: control.firstBaselineAnchor)
                       : label.firstBaselineAnchor.constraint(equalTo: v.centerYAnchor, constant: CapitalCentre.baseline(.systemFont(ofSize: 13)))]
@@ -522,14 +534,18 @@ final class SettingsController: NSObject, NSWindowDelegate {
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
+        // (The window is whole points tall; the groups, with their hairlines, half a point less at times.)
+        let under = stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)
+        under.priority = .init(999)
         NSLayoutConstraint.activate([
             background.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             background.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             background.topAnchor.constraint(equalTo: content.topAnchor),
             background.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            // (A point more over the groups than under them: the title bar's line is in it.)
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 17),
+            under,
             stack.widthAnchor.constraint(equalToConstant: Self.width - 32),
         ] + cards.map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor) })
         fitWindow()
@@ -540,7 +556,7 @@ final class SettingsController: NSObject, NSWindowDelegate {
         guard let content = panel.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let top = panel.frame.maxY
-        panel.setContentSize(NSSize(width: Self.width, height: content.fittingSize.height))
+        panel.setContentSize(NSSize(width: Self.width, height: content.fittingSize.height.rounded(.up)))
         if panel.isVisible { panel.setFrameTopLeftPoint(NSPoint(x: panel.frame.minX, y: top)) }
     }
 
@@ -739,8 +755,15 @@ final class SettingsController: NSObject, NSWindowDelegate {
         let text = refused ?? stored ?? (APIKey.source == .test ? "Test key" : "Paste key")
         let centred = NSMutableParagraphStyle()
         centred.alignment = .center
+        let font = NSFont.systemFont(ofSize: 13)
+        // (Set higher than the system's line has it, which is a third of a point low for capitals and more for the rest:
+        // its own middle in the field's. In a line of the font's height: a baseline moved does not make it taller.)
+        centred.minimumLineHeight = CentredLine.height(font)
+        centred.maximumLineHeight = centred.minimumLineHeight
+        let middle = text.first?.isUppercase == true ? font.capHeight / 2 : WordMiddle.height(of: text, font: font)
+        let raise = CapitalCentre.applies ? CentredLine.raise(middle: middle, font: font, scale: panel.backingScaleFactor) : 0
         keyField.placeholderAttributedString = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .paragraphStyle: centred,
+            .font: font, .paragraphStyle: centred, .baselineOffset: raise,
             .foregroundColor: refused != nil ? NSColor.systemRed : stored == nil ? NSColor.placeholderTextColor : NSColor.labelColor])
         keyRefusal = refused
     }
