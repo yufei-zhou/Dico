@@ -1049,6 +1049,8 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     var debugImportAsked: [String] = []
     /// Tests: the words the last import kept as already saved, their language not read (`WordStore.Imported.keptOnce`).
     private(set) var debugKeptOnce: [String] = []
+    /// Tests: the words the last import saved in a language not read (`WordStore.Imported.unknown`).
+    private(set) var debugUnknown: [String] = []
     /// Tests: the columns the last import did not read (F07).
     private(set) var debugUnread: [String] = []
 
@@ -2375,8 +2377,9 @@ extension PanelController: NSMenuDelegate {
         let imported = words.importStarred(found.enumerated().map {
             (word: $0.element.word, time: $0.element.time ?? now.addingTimeInterval(-Double($0.offset) / 1000), language: $0.element.language)
         })
-        let added = imported.added, keptOnce = imported.keptOnce
+        let added = imported.added, keptOnce = imported.keptOnce, unknown = imported.unknown
         debugKeptOnce = keptOnce.map { "\($0.word) (\($0.said))" }
+        debugUnknown = unknown.map { "\($0.word) (\($0.said))" }
         debugUnread = unread
         if !quiet {
             if !panel.isVisible { show(query: nil) }
@@ -2394,6 +2397,12 @@ extension PanelController: NSMenuDelegate {
             if !keptOnce.isEmpty {
                 let some = keptOnce.prefix(3).map { "“\($0.word)” (\($0.said))" }.joined(separator: ", ") + (keptOnce.count > 3 ? "…" : "")
                 notes.append("\(keptOnce.count) kept as already saved, their language not known: \(some).")
+            }
+            // (Saved, in a language the list says in a way not read — "English, French" —: each its own word, in no language,
+            // and said: which page it opens on is not what the list meant. G01)
+            if !unknown.isEmpty {
+                let some = unknown.prefix(3).map { "“\($0.word)” (\($0.said))" }.joined(separator: ", ") + (unknown.count > 3 ? "…" : "")
+                notes.append("\(unknown.count) saved in a language not known: \(some).")
             }
             // (What the file held and was not taken is said: the count alone looked like the whole file.)
             if skipped > 0 { notes.append("\(skipped) \(skipped == 1 ? "line" : "lines") skipped: no letters, or too long.") }

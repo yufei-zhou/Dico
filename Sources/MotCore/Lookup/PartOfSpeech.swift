@@ -25,8 +25,11 @@ public enum PartOfSpeech {
     /// Where an article's html says a part of speech (in UTF-16 units), in its order.
     public static func marks(in html: String) -> [Mark] {
         var out: [Mark] = []
-        let ns = html as NSString
-        for k in kinds where html.range(of: k.probe, options: .literal) != nil {
+        // (A string of Foundation's own: a Swift string is searched slowly, the whole of it for each kind of mark it
+        // does not have — a tenth of the time an index of a dictionary's Chinese took.)
+        let ns = NSString(string: html)
+        let html = ns as String
+        for k in kinds where ns.range(of: k.probe, options: .literal).location != NSNotFound {
             for m in k.pattern.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
                 out.append(Mark(at: m.range.location, raw: ns.substring(with: m.range(at: 1)), style: k.style))
             }

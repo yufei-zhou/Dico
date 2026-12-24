@@ -569,7 +569,7 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
     private func run(_ js: String, failed: (@MainActor () -> Void)? = nil) {
         let work = { [weak self] in
             guard let self else { return }
-            guard let failed else { _ = self.webView.evaluateJavaScript(js, completionHandler: nil); return }
+            guard let failed else { self.webView.evaluateJavaScript(js, completionHandler: nil); return }
             self.webView.evaluateJavaScript(js) { _, error in
                 guard let error else { return }
                 Self.log.error("page: \(js.prefix(60), privacy: .public): \(String(describing: error), privacy: .public)")
@@ -696,6 +696,7 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
         let focus = focus ?? result.focus
         current = result
         generation += 1
+        giveUpAwaited()
         if !keepAI { aiEpoch += 1; lastAI = nil }
         starShown = false
         // (Under a misspelt word, each entry shows its own headword.)
@@ -797,6 +798,7 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
     public func showCover(dictionaries: [(label: String, title: String)]) {
         current = nil
         generation += 1
+        giveUpAwaited()
         aiEpoch += 1
         lastAI = nil
         starShown = false
@@ -993,21 +995,30 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
         }
         for d in candidates {
             if let data = d.resource(String(path)) {
-                if !audio.play(data, name: String(path)) { speakInstead(language: d.languages.first) }
+                let asked = asking()
+                awaited = asked
+                audio.play(data, name: String(path)) { [weak self] plays in
+                    self?.awaited = nil
+                    if !plays { self?.speakInstead(language: d.languages.first, asked: asked) }
+                }
                 return
             }
         }
-        speakInstead(language: language)
+        speakInstead(language: language, asked: asking())
     }
 
     /// A Wikimedia Commons recording: downloaded once, then played from the cache.
     public func playRemote(_ path: String, language: String?) {
-        let text = soundText
+        let asked = asking()
         RemoteAudio.shared.fetch(path) { [weak self] data in
-            guard let self else { return }
-            if let data, self.audio.play(data, name: path) { return }
-            self.soundText = text
-            self.speakInstead(language: language)
+            // (Downloaded after another word came on show: not that word's to play.)
+            guard let self, self.stillShown(asked) else { return }
+            guard let data else { self.speakInstead(language: language, asked: asked); return }
+            self.awaited = asked
+            self.audio.play(data, name: path) { [weak self] plays in
+                self?.awaited = nil
+                if !plays { self?.speakInstead(language: language, asked: asked) }
+            }
         }
     }
 
@@ -1039,12 +1050,37 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
 
     private var soundText: (text: String, time: Date)?
 
-    /// A recording that can't be played or is missing: read its words.
-    private func speakInstead(language: String?) {
+    /// What a recording was asked of: the word on show and the page's language then, and the words beside the speaker
+    /// that was clicked, which the page tells a moment before. An answer may come late — the recording downloaded, the
+    /// system's player waiting for the sound device —, when another word is on show, or the page of its other language.
+    struct Asked {
+        let headword: String?, language: String?, lit: String?
+        let words: String?
+    }
+    private func asking() -> Asked {
         // (A speaker icon is not what a recording says.)
         let recent = soundText.flatMap { Date().timeIntervalSince($0.time) < 4 && $0.text.contains(where: \.isLetter) ? $0.text : nil }
         soundText = nil
-        guard let text = recent ?? current?.headword else { NSSound.beep(); return }
+        return Asked(headword: current?.headword, language: current?.language, lit: litLanguage, words: recent)
+    }
+    private func stillShown(_ asked: Asked) -> Bool {
+        asked.headword == current?.headword && asked.language == current?.language && asked.lit == litLanguage
+    }
+    /// A recording asked for and not yet answered: the player still waits for the sound device.
+    private var awaited: Asked?
+    /// Another word came on show, or the page of the other language: a recording still waited for is given up — it
+    /// does not start when the device answers at last, under a word it is not of. (One that plays goes on.)
+    private func giveUpAwaited() {
+        guard let asked = awaited, !stillShown(asked) else { return }
+        awaited = nil
+        audio.stop()
+    }
+
+    /// A recording that can't be played or is missing: read its words — those of the speaker it was asked of, to the
+    /// reader of the page it was asked on (not the next word's, in the voice of the language since lit).
+    private func speakInstead(language: String?, asked: Asked) {
+        guard stillShown(asked) else { return }
+        guard let text = asked.words ?? current?.headword else { NSSound.beep(); return }
         audio.speak(text, language: language ?? current?.language)
     }
 
@@ -1075,7 +1111,7 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
             // A tab was lit (a click on it): its dictionary's language.
             if let gen = body["generation"] as? Int, gen == generation, let l = body["lang"] as? String {
                 let lit = l.isEmpty ? nil : l
-                if lit != litLanguage { litLanguage = lit; onLit?() }
+                if lit != litLanguage { litLanguage = lit; giveUpAwaited(); onLit?() }
             }
         case "chip":
             onChip?()

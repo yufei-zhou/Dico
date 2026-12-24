@@ -1,4 +1,5 @@
 import Foundation
+import MotCore
 
 /// The page both the popup and the dictionary window show: a header (headword, pronunciation, speaker,
 /// phrase/word switch), one tab per dictionary that stays at the top, the dictionaries one after another and
@@ -461,7 +462,9 @@ enum Shell {
       if (i === lit) return;
       lit = i;
       [...$('chips').querySelectorAll('span')].forEach((t, j) => t.classList.toggle('on', j === i));
-      placeWhite(glide);
+      // (No glide in a page that is not on show, where none runs — the white stayed on the tab it left until the
+      // window was seen or resized —, nor in one asked to move less: there it is on its tab at once.)
+      placeWhite(glide && !document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches);
       const s = sections[i];
       if (!s) return;
       const said = ipas[s.lang || ''] || '', other = $('ipa').textContent !== said;
@@ -1421,13 +1424,25 @@ enum Shell {
         }
         const isWord = c => /[a-z0-9\\u00c0-\\u024f]/i.test(c);
         const holding = at => { let lo = 0, hi = nodes.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (nodes[m].start <= at) lo = m; else hi = m - 1; } return nodes[lo]; };
+        // (A link to another expression, named with these words and more — a list's "go off on a tangent" for "go off
+        // on" — is that one's name, not a place that says what these are. Not "go off on someone": whom it is said of.)
+        const stands = new Set(\(LookupEngine.standIns.sorted().description)), leads = new Set(\(LookupEngine.leadIns.sorted().description));
+        const namesLonger = (at, q) => {
+          const link = holding(at).node.parentElement && holding(at).node.parentElement.closest('a');
+          if (!link) return false;
+          const t = fold(link.textContent).replace(/\\s+/g, ' ').trim();
+          const i = t.indexOf(q);
+          if (t === q || i < 0) return false;
+          const words = s => s.split(/[^a-z\\u00c0-\\u024f']+/).filter(w => w);
+          return words(t.slice(0, i)).some(w => !stands.has(w) && !leads.has(w)) || words(t.slice(i + q.length)).some(w => !stands.has(w));
+        };
         for (const raw of list) {
           const q = fold(raw).replace(/\\s+/g, ' ').trim();
           if (q.length < 2) continue;
           let at = -1, from = 0;
           while ((at = text.indexOf(q, from)) >= 0) {
             const before = at > 0 ? text[at - 1] : ' ', after = at + q.length < text.length ? text[at + q.length] : ' ';
-            if (!isWord(before) && !isWord(after)) break;
+            if (!isWord(before) && !isWord(after)) { if (!namesLonger(at, q)) break; from = at + 1; continue; }
             // (Or an element's whole text: the expression, and its part of speech right after it.)
             const i = holding(at);
             if (text.slice(i.start, i.start + i.node.nodeValue.length).trim() === q) break;
@@ -1488,19 +1503,27 @@ enum Shell {
         if (find) { try { findText(JSON.parse(find)); } catch (_) {} }
       }
       // The words a recording belongs to (read aloud when the file can't be played): the text
-      // right after the speaker icon, up to a line break, a new block or a translation.
+      // right after the speaker icon, up to a line break, a new block or a translation — without another recording's
+      // speaker, whose label is not this one's words ("fr 🔊 Canadian 🔊": "Canadian" was read, in French, for the word).
+      // Words, that is: a label of one word ("fr", "UK") or a pronunciation written out ("bōⁿ-ˈzhür", "/ˈæpl/") is not
+      // what the recording says — none then, and the entry's word is read.
       const cjk = /[\\u2E80-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFF00-\\uFFEF]/;
+      const respelt = /[\\u0250-\\u036F\\u1D00-\\u1DBF\\u2070-\\u209F]|^[\\s]*[\\/\\[\\\\]/;
+      const sayable = t => !respelt.test(t.normalize('NFC')) && (t.match(/[A-Za-z\\u00C0-\\u024F]{2,}/g) || []).length >= 2;
       function spoken(a) {
         let out = '';
         for (let n = a.nextSibling; n && out.length < 300; n = n.nextSibling) {
           if (n.nodeName === 'BR') { if (out.trim()) break; else continue; }
+          if (n.nodeType === 1 && (n.matches('a[href^="sound:" i]') || n.querySelector('a[href^="sound:" i]'))) continue;
           const t = n.textContent || '';
           if (cjk.test(t)) { out += t.split(cjk)[0]; break; }
           if (n.nodeType === 1 && out.trim() && getComputedStyle(n).display !== 'inline') break;
           out += t;
         }
         out = out.replace(/\\s+/g, ' ').trim();
-        return out || (a.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (sayable(out)) return out;
+        const own = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+        return sayable(own) ? own : '';
       }
       document.addEventListener('click', e => {
         const a = e.target.closest && e.target.closest('a[href^="sound://"],a[href^="x-dictionary:"]');

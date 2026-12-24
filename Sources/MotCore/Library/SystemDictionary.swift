@@ -239,6 +239,116 @@ public final class SystemDictionary: MotDictionary, @unchecked Sendable {
         return articles["\(entry.offset)|\(entry.key)"]
     }
 
+    // MARK: Chinese typed
+
+    /// The words the dictionary's own entry for a Chinese word gives for it — "牛奶": milk; "电场": electric field —, in
+    /// the entry's order: a dictionary of Chinese words too (the system's Oxford, English–Chinese and Chinese–English)
+    /// is asked for its entry, as one with an index of its entries' Chinese is asked for the entries that give the word.
+    /// (It was not: "牛奶" found "dairy", by 牛奶的, in a library whose own dictionary says "牛奶 milk"; "电场" only wind
+    /// farms. The review of 002d542, G10.) Its Chinese entries are filed with how they are said after them ("牛奶
+    /// niúnǎi"), under the word as their title. What it gives is not looked up here: a translation no dictionary lists
+    /// ("speed of sound") is no word to open (`LookupEngine.headwords(forChinese:)`).
+    public override func headwords(forChinese word: String, limit: Int) -> [ChineseIndex.Hit] {
+        var out: [ChineseIndex.Hit] = []
+        var seen = Set<String>()
+        for entry in chineseEntries(of: word) {
+            for t in entry.translations where out.count < limit && seen.insert(Fold.key(t.text)).inserted {
+                out.append(ChineseIndex.Hit(key: t.text, term: word.trimmingCharacters(in: .whitespacesAndNewlines), sense: t.sense, exact: true))
+            }
+        }
+        return out
+    }
+
+    /// Its own entry for the Chinese word says the word is a noun, the name of a thing — "牛奶  niúnǎi noun" —: by the
+    /// part of speech the entry gives first. nil: it has no entry for the word.
+    public override func namesAThing(chinese word: String) -> Bool? {
+        chineseEntries(of: word).first.map { $0.partsOfSpeech.first?.hasPrefix("noun") == true }
+    }
+
+    struct ChineseEntry {
+        var translations: [(text: String, sense: Int)] = []
+        var partsOfSpeech: [String] = []
+    }
+
+    private func chineseEntries(of word: String) -> [ChineseEntry] {
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard languages.contains(where: { $0.hasPrefix("zh") }), ChineseGloss.hasHan(w), w.count <= 12 else { return [] }
+        var out: [ChineseEntry] = []
+        for hit in search(w) where hit.lemma == w && hit.anchor == nil && ChineseGloss.hasHan(hit.headword) {
+            DCS.lock.lock()
+            let xhtml = DCS.data?(hit.record, 2)?.takeRetainedValue() as String?
+            DCS.lock.unlock()
+            if let xhtml, !xhtml.isEmpty { out.append(Self.chineseEntry(xhtml)) }
+        }
+        return out
+    }
+
+    /// What a Chinese entry says of its word: the parts of speech it gives, in its order, and its translations, sense
+    /// by sense (0 is the first) — the entry's own, not those of its examples ("挤牛奶: milk a cow"), nor the words it
+    /// sends to ("→ 微积分") —, each without what it adds in brackets ("aluminium (Al)"); not an account of the word
+    /// in a sentence's length.
+    ///
+    /// As the system's Oxford marks them: a part of speech is `ps`, a sense `semb`, an example `exg`, a reference `xrg`,
+    /// a translation `trans`.
+    static func chineseEntry(_ xhtml: String) -> ChineseEntry {
+        let body = xhtml.range(of: "<body").map { xhtml[$0.lowerBound...] } ?? xhtml[...]
+        var out = ChineseEntry()
+        // What is open, outermost first: 1 a sense, 2 an example or a reference, 0 anything else.
+        var open: [Int] = []
+        var senses = 0, asides = 0, sense = -1
+        // The element whose text is taken, by how many are open with it, and whether it is a translation.
+        var taking: (depth: Int, translation: Bool)?
+        var text = ""
+        var i = body.startIndex
+        while i < body.endIndex {
+            guard body[i] == "<" else {
+                let next = body[i...].firstIndex(of: "<") ?? body.endIndex
+                if taking != nil { text += body[i..<next] }
+                i = next
+                continue
+            }
+            guard let end = body[i...].firstIndex(of: ">") else { break }
+            let tag = body[body.index(after: i)..<end]
+            i = body.index(after: end)
+            if tag.hasPrefix("/") {
+                if let t = taking, t.depth == open.count {
+                    taking = nil
+                    if t.translation { if let word = word(ofTranslation: text) { out.translations.append((word, max(sense, 0))) } }
+                    else if case let said = text.trimmingCharacters(in: .whitespacesAndNewlines), !said.isEmpty { out.partsOfSpeech.append(said) }
+                }
+                if let kind = open.popLast() { if kind == 1 { senses -= 1 } else if kind == 2 { asides -= 1 } }
+                continue
+            }
+            if tag.hasPrefix("!") || tag.hasPrefix("?") || tag.hasSuffix("/") { continue }
+            let classes = Self.classes(of: tag)
+            let kind = classes.contains("semb") ? 1 : classes.contains("exg") || classes.contains("xrg") ? 2 : 0
+            open.append(kind)
+            if kind == 1 { senses += 1; sense += 1 } else if kind == 2 { asides += 1 }
+            guard taking == nil else { continue }
+            if classes.contains("trans"), senses > 0, asides == 0 { taking = (open.count, true); text = "" }
+            else if classes.contains("ps"), senses == 0 { taking = (open.count, false); text = "" }
+        }
+        return out
+    }
+
+    private static func classes(of tag: Substring) -> [Substring] {
+        guard let a = tag.range(of: "class=\""), let b = tag[a.upperBound...].firstIndex(of: "\"") else { return [] }
+        return tag[a.upperBound..<b].split(separator: " ")
+    }
+
+    static func word(ofTranslation raw: String) -> String? {
+        var t = raw
+        for (entity, character) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&nbsp;", " ")] {
+            t = t.replacingOccurrences(of: entity, with: character)
+        }
+        while let a = t.firstIndex(of: "("), let b = t[a...].firstIndex(of: ")") { t.removeSubrange(a...b) }
+        t = t.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: " ;,.!?:"))
+        guard !t.isEmpty, t.count <= 60, t.split(separator: " ").count <= 8, t.contains(where: \.isLetter),
+              !ChineseGloss.hasHan(t), !t.contains("("), !t.contains("…") else { return nil }
+        return t
+    }
+
     /// Files of the dictionary bundle referenced by an entry (images), never outside it.
     public override func resource(_ rawPath: String) -> Data? {
         let path = rawPath.removingPercentEncoding ?? rawPath

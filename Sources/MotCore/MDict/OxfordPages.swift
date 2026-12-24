@@ -159,8 +159,7 @@ enum OxfordPages {
 
     // MARK: An expression inside an entry
 
-    private static let heads = try! NSRegularExpression(pattern: "<span class=\"t-(?:pv|idm)\" id=\"([^\"]+)\">(.*?)</span>",
-                                                        options: [.dotMatchesLineSeparators])
+    private static let heads = try! NSRegularExpression(pattern: "<span class=\"t-(?:pv|idm)\" id=\"([^\"]+)\">")
     /// What stands for any person or thing in the way the dictionary writes an expression: "give sb/sth up".
     private static let placeholders: Set<String> = ["sb", "sth", "sb's", "sth's"]
 
@@ -174,7 +173,9 @@ enum OxfordPages {
     private static func words(ofHead html: String) -> [HeadWord] {
         var plain = Gist.plain(html)
         plain.unicodeScalars.removeAll { $0 == "\u{02C8}" || $0 == "\u{02CC}" }
-        plain = plain.replacingOccurrences(of: "↔", with: " ")
+        // (Words between "/" are one word's forms, wherever the page's own tags left a space beside it: "brought</a>/<a>
+        // dragged" is "brought/dragged", not two words the expression must both have.)
+        plain = plain.replacingOccurrences(of: "↔", with: " ").replacingOccurrences(of: " ?/ ?", with: "/", options: .regularExpression)
         var out: [HeadWord] = []
         var depth = 0
         var word = ""
@@ -200,7 +201,10 @@ enum OxfordPages {
     static func plain(_ caption: String) -> String {
         var s = Gist.plain(caption)
         s.unicodeScalars.removeAll { $0 == "\u{02C8}" || $0 == "\u{02CC}" }
+        // (No space beside "/" or inside a bracket, where the page's tags left one: "rely on / upon sb /sth".)
         return s.replacingOccurrences(of: "↔", with: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .replacingOccurrences(of: " ?/ ?", with: "/", options: .regularExpression)
+            .replacingOccurrences(of: "( ", with: "(").replacingOccurrences(of: " )", with: ")")
     }
 
     private static func matches(_ head: ArraySlice<HeadWord>, _ phrase: ArraySlice<String>) -> Bool {
@@ -211,11 +215,18 @@ enum OxfordPages {
     }
 
     /// Whether the dictionary's way of writing an expression ("give sth↔up", "look forward to sth")
-    /// is this expression as a text has it ("give up", "look forward to").
+    /// is this expression as a text has it ("give up", "look forward to") — or as the dictionary itself writes it, the
+    /// key it files it under: "a bad/rotten apple", "take sth↔off", "stick out (of sth)", "I don't believe it!". (Such a
+    /// key led nowhere, or to the whole entry of one of its words: its words between "/", in brackets or before "!" are
+    /// none a text has.)
     static func heading(_ caption: String, is phrase: String) -> Bool {
         let wanted = Fold.key(phrase).split(separator: " ").map(String.init)
         let head = words(ofHead: caption)
-        return wanted.count >= 2 && head.contains(where: { !$0.optional }) && matches(head[...], wanted[...])
+        guard wanted.count >= 2, head.contains(where: { !$0.optional }) else { return false }
+        if matches(head[...], wanted[...]) { return true }
+        guard phrase.contains(where: { "/↔()!?…,.;:".contains($0) }) else { return false }
+        let written = words(ofHead: phrase)
+        return written.count == head.count && zip(written, head).allSatisfy { $0.forms == $1.forms && $0.optional == $1.optional }
     }
 
     /// The id of the place in an entry where it explains an expression: the phrasal verb or idiom
@@ -225,7 +236,20 @@ enum OxfordPages {
         guard phrase.contains(" ") else { return nil }
         let ns = html as NSString
         for m in heads.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
-            if heading(ns.substring(with: m.range(at: 2)), is: phrase) { return ns.substring(with: m.range(at: 1)) }
+            // (The heading whole: it may hold other spans — its words that may be exchanged, each in one.)
+            let from = m.range.location + m.range.length
+            var depth = 1, at = from, end = NSNotFound
+            while depth > 0 {
+                let close = ns.range(of: "</span>", options: .literal, range: NSRange(location: at, length: ns.length - at))
+                guard close.location != NSNotFound else { break }
+                let open = ns.range(of: "<span", options: .literal, range: NSRange(location: at, length: close.location - at))
+                if open.location != NSNotFound { depth += 1; at = open.location + open.length; continue }
+                depth -= 1
+                if depth == 0 { end = close.location }
+                at = close.location + close.length
+            }
+            guard end != NSNotFound else { continue }
+            if heading(ns.substring(with: NSRange(location: from, length: end - from)), is: phrase) { return ns.substring(with: m.range(at: 1)) }
         }
         return nil
     }

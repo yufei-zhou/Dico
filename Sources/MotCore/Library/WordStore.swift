@@ -349,8 +349,14 @@ public final class WordStore: @unchecked Sendable {
     public struct Imported: Equatable, Sendable {
         public var added = 0
         public var keptOnce: [(word: String, said: String)] = []
+        /// Those added whose language the list said in a way read as none ("Klingon", "English, French"): each saved as
+        /// its own word, in no language, with what the list said — and that is said. (Such a word was taken for one saved
+        /// with no language said, which the next line of the same word in French "completed": one "pain", French, at the
+        /// other's date. The review of 002d542, G01.)
+        public var unknown: [(word: String, said: String)] = []
         public static func == (a: Imported, b: Imported) -> Bool {
-            a.added == b.added && a.keptOnce.map { $0.word + "\u{1}" + $0.said } == b.keptOnce.map { $0.word + "\u{1}" + $0.said }
+            func all(_ l: [(word: String, said: String)]) -> [String] { l.map { $0.word + "\u{1}" + $0.said } }
+            return a.added == b.added && all(a.keptOnce) == all(b.keptOnce) && all(a.unknown) == all(b.unknown)
         }
     }
 
@@ -358,8 +364,8 @@ public final class WordStore: @unchecked Sendable {
         var done = Imported()
         lock.lock()
         let outcome = make(starredURL) { _ in { list in
-            let (n, completed, kept) = Self.merge(items, into: &list)
-            done = Imported(added: n, keptOnce: kept)
+            let (n, completed, kept, unknown) = Self.merge(items, into: &list)
+            done = Imported(added: n, keptOnce: kept, unknown: unknown)
             return n > 0 || completed
         } }
         lock.unlock()
@@ -367,17 +373,23 @@ public final class WordStore: @unchecked Sendable {
         return done
     }
 
-    /// `star`'s words put in a list: how many were added, whether one saved before languages were kept got one, and those
-    /// kept once (`Imported.keptOnce`).
-    private static func merge(_ items: [(word: String, time: Date, language: String?)], into list: inout [Item]) -> (Int, Bool, [(word: String, said: String)]) {
+    /// `star`'s words put in a list: how many were added, whether one saved before got its language, those kept once
+    /// (`Imported.keptOnce`) and those added in a language not read (`Imported.unknown`).
+    private static func merge(_ items: [(word: String, time: Date, language: String?)], into list: inout [Item])
+        -> (Int, Bool, [(word: String, said: String)], [(word: String, said: String)]) {
         var added = 0, completed = false
-        var kept: [(word: String, said: String)] = []
+        var kept: [(word: String, said: String)] = [], unknown: [(word: String, said: String)] = []
         // (What is there, looked up rather than gone through for each word: a list of 16,000 took seconds.)
         func key(_ w: String, _ l: String?) -> String { w + "\u{1}" + (l ?? "") }
         var there = Set(list.map { key($0.word, $0.language) })
         var words = Set(list.map(\.word))
-        var legacy: [String: [Int]] = [:]
-        for (k, item) in list.enumerated() where item.language == nil { legacy[item.word, default: []].append(k) }
+        // Saved with no language said — before languages were kept, or from a list that said none of it ("", "unknown") —:
+        // `legacy`. Saved from a list that said one, in a way read as none ("Klingon", "English, French"): `unread`, and
+        // only those that were there before this list.
+        var legacy: [String: [Int]] = [:], unread: [String: Int] = [:]
+        for (k, item) in list.enumerated() where item.language == nil {
+            if LanguageTag.saysNone(item.tag) { legacy[item.word, default: []].append(k) } else { unread[item.word] = k }
+        }
         for given in items {
             // (Its language read as the list's are: "en-US" is English, kept as said beside it. E05)
             let read = LanguageTag.read(given.language)
@@ -387,38 +399,54 @@ public final class WordStore: @unchecked Sendable {
             guard !there.contains(key(w, i.language)) else {
                 // (Two languages not read in one list — "Klingon", then "Elvish" —: the word saved in the first stands for
                 // the second, and that is said: the second was left out with nothing said. F04)
-                if i.language == nil, let said = i.tag, !list.contains(where: { $0.word == w && $0.tag == said }),
+                if i.language == nil, let said = i.tag, !LanguageTag.saysNone(said), !list.contains(where: { $0.word == w && $0.tag == said }),
                    !kept.contains(where: { $0.word == w && $0.said == said }) { kept.append((w, said)) }
                 continue
             }
-            // One saved before languages were kept is this word: it gets the language the list says, and the word in
-            // another language the list has is added beside it ("pain" of no language, a list of English and French
-            // "pain": the two). (Taken for the word in any language, it kept the list's languages out.)
-            if let l = i.language, let k = legacy[w]?.first {
+            // One saved with no language said is this word: it gets the language the list says, and the word in another
+            // language the list has is added beside it ("pain" of no language, a list of English and French "pain": the
+            // two). (Taken for the word in any language, it kept the list's languages out.)
+            // One whose language a list said, and was not read, is a word of its own — not this one: "pain" in "Klingon"
+            // and the French "pain" of the next line are two, each at its date. Put right only by a list read later that
+            // has the word at the very moment it was saved: the same list, its language said otherwise ("Québécois",
+            // then "fr-CA"). (G01)
+            let unsaid = legacy[w]?.first
+            let putRight = unsaid == nil ? unread[w].flatMap { list[$0].time == i.time ? $0 : nil } : nil
+            if let l = i.language, let k = unsaid ?? putRight {
                 list[k].language = l
                 // (Its language as this list says it, which is what an export writes back: the language said before and
                 // read as none — "French (Canada)" — was, and the backup was read back in no language. F04)
                 list[k].tag = i.tag
-                legacy[w]?.removeFirst()
-                if legacy[w]?.isEmpty == true { legacy[w] = nil; there.remove(key(w, nil)) }
+                if unsaid != nil {
+                    legacy[w]?.removeFirst()
+                    if legacy[w]?.isEmpty == true { legacy[w] = nil }
+                } else {
+                    unread[w] = nil
+                }
+                if !list.contains(where: { $0.word == w && $0.language == nil }) { there.remove(key(w, nil)) }
                 there.insert(key(w, l))
                 completed = true
                 continue
             }
-            // (A list that says no language: a word saved in any is there. One that says one read as none — "Klingon" —
-            // the word saved already in another way stands for it, and that is said, unless it was said so there.)
-            if i.language == nil, words.contains(w) {
-                if let said = i.tag, !list.contains(where: { $0.word == w && $0.tag == said }) { kept.append((w, said)) }
-                continue
+            if i.language == nil {
+                if LanguageTag.saysNone(i.tag) {
+                    // (A list that says no language: a word saved in any is there.)
+                    if words.contains(w) { continue }
+                    legacy[w, default: []].append(list.count)
+                } else if let said = i.tag {
+                    // (One it says in a way not read: saved as the list has it, beside the word in another language —
+                    // and said. Left out, as stood for by the word saved already, in one order of two lines; a word of
+                    // its own in the other.)
+                    unknown.append((w, said))
+                }
             }
-            if i.language == nil { legacy[w, default: []].append(list.count) }
             list.append(Item(word: w, time: i.time, language: i.language, tag: i.tag))
             there.insert(key(w, i.language)); words.insert(w)
             added += 1
         }
         // (Newest first; those of one moment in the order they were in.)
         list = list.enumerated().sorted { $0.element.time != $1.element.time ? $0.element.time > $1.element.time : $0.offset < $1.offset }.map(\.element)
-        return (added, completed, kept)
+        return (added, completed, kept, unknown)
     }
 
     /// Takes one saved word away (see `removable`): the list's row in its own language, nothing more. Returns whether one was.

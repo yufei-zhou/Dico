@@ -3,15 +3,88 @@ import MotCore
 import MotKit
 import os
 
+/// A page an answer is shown on: the dictionaries' page of the window, or of the popup.
+@MainActor
+protocol AIPage: AnyObject {
+    /// Raised with each new page shown: an answer on its way to the page before is not this one's.
+    var aiEpoch: Int { get }
+    func showAI(_ card: AICard?)
+}
+extension ArticleView: AIPage {}
+
 /// Asks GPT or Claude (whose key is stored) and streams the answer into an article view's card.
 @MainActor
 final class Assistant {
+    /// How the service is reached. (Tests put their own in its place: nothing leaves the machine.)
+    struct Service: Sendable {
+        /// Reading the key may put up the system's Keychain prompt: never called on the main thread.
+        var key: @Sendable () -> String? = { APIKey.read() }
+        var stream: @Sendable (_ key: String, _ body: Data, _ provider: AIProvider, _ onUpdate: @escaping @Sendable (String) -> Void) async throws -> OpenAIClient.Result = { key, body, provider, onUpdate in
+            try await OpenAIClient.stream(key: key, body: body, provider: provider, onUpdate: onUpdate)
+        }
+    }
+
+    /// A question on its way to the service. It is asked once, for however many pages wait for its answer: the window
+    /// and the popup, asked the same thing within the same second or two, each sent it — two answers paid for, of one
+    /// question (the review of 002d542, G12).
+    @MainActor
+    private final class Flight {
+        /// What makes it the same question: what is asked — the kind, the text, its sentence, the page's language —
+        /// and of which model (whose is the service).
+        struct Key: Hashable {
+            let task: AI.Task
+            let model: String
+        }
+        /// A page that waits for the answer, as it stood when it asked.
+        struct Listener {
+            weak var page: (any AIPage)?
+            let epoch: Int
+            /// The page's own card: where it stands on that page, the room held for it.
+            let card: AICard
+        }
+        /// What has come of the answer so far: the same for every page.
+        struct News {
+            var service: String
+            var model: String
+            var answer = AI.Answer()
+            var busy = true
+            var error = ""
+        }
+        let key: Key
+        var listeners: [ObjectIdentifier: Listener] = [:]
+        var news: News?
+        var work: Task<Void, Never>?
+        /// Over: what still comes of its stream (an update handed to the main thread before the end) is not shown.
+        var landed = false
+
+        init(key: Key) { self.key = key }
+
+        func card(for listener: Listener) -> AICard {
+            var c = listener.card
+            guard let n = news else { return c }
+            c.service = n.service; c.model = n.model
+            c.term = n.answer.term; c.ipa = n.answer.ipa; c.meaning = n.answer.meaning
+            c.sentence = n.answer.sentence; c.note = n.answer.note
+            c.busy = n.busy; c.error = n.error
+            return c
+        }
+
+        /// Every page that still shows what it asked from is given what has come.
+        func tell(_ news: News) {
+            guard !landed else { return }
+            self.news = news
+            for l in listeners.values {
+                if let page = l.page, page.aiEpoch == l.epoch { page.showAI(card(for: l)) }
+            }
+        }
+    }
+
     let cache: AICache
-    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var tickets: [ObjectIdentifier: UUID] = [:]
-    /// The question on its way in each view: what is asked, of which model, on which page.
-    private var flying: [ObjectIdentifier: (task: AI.Task, model: String, epoch: Int)] = [:]
-    /// Tests: every request made (task name, text, sentence).
+    var service = Service()
+    private var flights: [Flight.Key: Flight] = [:]
+    /// The question each page waits for.
+    private var waiting: [ObjectIdentifier: Flight.Key] = [:]
+    /// Tests: every request made (task name, text, sentence) — "shared": answered by a request already on its way.
     var onRequest: (([String: Any]) -> Void)?
 
     init(root: URL) { cache = AICache(root: root) }
@@ -55,117 +128,131 @@ final class Assistant {
         return c
     }
 
-    func cancel(in view: ArticleView) {
-        let id = ObjectIdentifier(view)
-        tasks[id]?.cancel()
-        tasks[id] = nil
-        tickets[id] = nil
-        flying[id] = nil
+    /// The page waits for no answer any more. The question goes on while another page waits for it.
+    func cancel(in page: any AIPage) {
+        let id = ObjectIdentifier(page)
+        guard let key = waiting.removeValue(forKey: id), let flight = flights[key] else { return }
+        flight.listeners[id] = nil
+        guard flight.listeners.isEmpty else { return }
+        flight.work?.cancel()
+        flights[key] = nil
     }
 
-    /// The answer to this is on its way to the page `view` shows.
-    func isAsking(_ task: AI.Task, in view: ArticleView) -> Bool {
-        let id = ObjectIdentifier(view)
-        guard tasks[id] != nil, let f = flying[id] else { return false }
-        return f.task == task && f.model == AI.model.id && f.epoch == view.aiEpoch
+    /// The answer to this is on its way to the page `page` shows.
+    func isAsking(_ task: AI.Task, in page: any AIPage) -> Bool {
+        let id = ObjectIdentifier(page)
+        guard let key = waiting[id], key == Flight.Key(task: task, model: AI.model.id),
+              let listener = flights[key]?.listeners[id] else { return false }
+        return listener.epoch == page.aiEpoch
     }
 
-    /// Shows the card in `view` and fills it: from the cache when this was asked before, else from the API.
-    func ask(_ task: AI.Task, in view: ArticleView, top: Bool = false) {
+    /// Shows the card in `page` and fills it: from the cache when this was asked before, else from the API.
+    func ask(_ task: AI.Task, in page: any AIPage, top: Bool = false) {
         // The same question, on its way to this very page (asked by itself a moment ago, and now by hand; a second
         // press): it goes on. Sent again, the service would have been asked — and paid — twice for one answer.
-        if isAsking(task, in: view) { return }
-        cancel(in: view)
+        if isAsking(task, in: page) { return }
+        let id = ObjectIdentifier(page)
         let model = AI.model
+        let key = Flight.Key(task: task, model: model.id)
+        // (Whatever else the page waited for is left. The same question, asked from the page it showed before: that
+        // one goes on, for this page.)
+        if waiting[id] != key { cancel(in: page) }
         var card = placeholder(for: task, top: top)
-        func fill(_ a: AI.Answer) {
-            card.term = a.term; card.ipa = a.ipa; card.meaning = a.meaning; card.sentence = a.sentence; card.note = a.note
-        }
         // (An answer kept from before that does not answer it — no meaning — is not given again: it is asked anew.)
         if let cached = cache.answer(model: model, task: task), AI.answers(task, with: cached) {
-            fill(cached)
+            cancel(in: page)
+            card.term = cached.term; card.ipa = cached.ipa; card.meaning = cached.meaning; card.sentence = cached.sentence; card.note = cached.note
             card.busy = false
-            view.showAI(card)
+            page.showAI(card)
             onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": true])
             return
         }
-        view.showAI(card)
+        let listener = Flight.Listener(page: page, epoch: page.aiEpoch, card: card)
+        // Asked already — from the other window —, and not answered yet: this page waits for that answer, and shows
+        // what has come of it.
+        if let flight = flights[key] {
+            flight.listeners[id] = listener
+            waiting[id] = key
+            page.showAI(flight.card(for: listener))
+            onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": false, "shared": true, "model": model.id])
+            return
+        }
+        page.showAI(card)
         onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": false, "model": model.id])
-        let id = ObjectIdentifier(view)
-        let ticket = UUID()
-        tickets[id] = ticket
-        let epoch = view.aiEpoch
-        flying[id] = (task, model.id, epoch)
+        let flight = Flight(key: key)
+        flight.listeners[id] = listener
+        flights[key] = flight
+        waiting[id] = key
         let cache = self.cache
-        let base = card
-        tasks[id] = Task { [weak self, weak view] in
-            var card = base
+        let service = self.service
+        flight.work = Task { [weak self] in
+            var news = Flight.News(service: model.provider.name, model: model.name)
             var provider = model.provider
             /// What has come of the answer so far (written as it streams in, read should the stream fail).
             let streamed = OSAllocatedUnfairLock(initialState: "")
-            @MainActor func current() -> ArticleView? {
-                guard let self, let view, self.tickets[id] == ticket, view.aiEpoch == epoch else { return nil }
-                return view
+            /// The last of it: told to the pages that wait (nothing, for a question no page waits for any more), and
+            /// the question is no longer on its way — asked again, it is asked anew.
+            @MainActor func land(_ last: Flight.News?) {
+                if let last { flight.tell(last) }
+                flight.landed = true
+                guard let self, self.flights[key] === flight else { return }
+                self.flights[key] = nil
+                for id in flight.listeners.keys where self.waiting[id] == key { self.waiting[id] = nil }
             }
             do {
                 // Reading the key may put up the system's Keychain prompt: never on the main thread.
-                guard let key = await Task.detached(operation: { APIKey.read() }).value else { throw AIError.noKey }
+                guard let secret = await Task.detached(operation: { service.key() }).value else { throw AIError.noKey }
                 // The key itself says whose it is. (Should its short form have said otherwise, or not been there
                 // to say: that provider's model.)
-                provider = AIProvider.of(key: key)
+                provider = AIProvider.of(key: secret)
                 let used = provider == model.provider ? model : AI.model(of: provider)
-                card.service = provider.name
-                card.model = used.name
-                let shown = card
-                let result = try await OpenAIClient.stream(key: key, body: AI.request(model: used, task: task), provider: provider) { text in
+                news.service = provider.name
+                news.model = used.name
+                let shown = news
+                let result = try await service.stream(secret, AI.request(model: used, task: task), provider) { text in
                     streamed.withLock { $0 = text }
                     let answer = AI.parse(text)
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let view = current() else { return }
-                            var c = shown
-                            c.term = answer.term; c.ipa = answer.ipa; c.meaning = answer.meaning
-                            c.sentence = answer.sentence; c.note = answer.note
-                            view.showAI(c)
+                            var n = shown
+                            n.answer = answer
+                            flight.tell(n)
                         }
                     }
                 }
                 let answer = AI.parse(result.text)
-                card.term = answer.term; card.ipa = answer.ipa; card.meaning = answer.meaning
-                card.sentence = answer.sentence; card.note = answer.note
-                card.busy = false
+                news.answer = answer
+                news.busy = false
                 // Should another model have answered than the one asked: say which.
                 if !result.model.isEmpty, !result.model.hasPrefix(used.id) {
-                    card.model = AI.models(of: provider).first { result.model.hasPrefix($0.id) }?.name ?? result.model
+                    news.model = AI.models(of: provider).first { result.model.hasPrefix($0.id) }?.name ?? result.model
                 }
-                if result.refused { card.error = "\(provider.name) didn't answer this" }
-                else if answer.isEmpty { card.error = "No answer came back" }
+                if result.refused { news.error = "\(provider.name) didn't answer this" }
+                else if answer.isEmpty { news.error = "No answer came back" }
                 // (Said to be complete, and whole: its object closed — and what was asked is in it. A service may say it
                 // is done with the answer still inside a string, or with its fields left out.)
                 else if result.completed, AI.isComplete(result.text) {
                     if AI.answers(task, with: answer) { cache.store(answer, model: used, task: task) }
-                    else { card.error = "The answer was incomplete. ⌘↩ asks again." }
+                    else { news.error = "The answer was incomplete. ⌘↩ asks again." }
                 }
                 // (Stopped at the length limit, the connection ended, or what came is not whole: what came stays, and
                 // says it is not all. It is not kept: asked again, it is asked anew.)
-                else { card.error = "The answer was cut short. ⌘↩ asks again." }
-                current()?.showAI(card)
+                else { news.error = "The answer was cut short. ⌘↩ asks again." }
+                land(news)
             } catch is CancellationError {
+                land(nil)
             } catch let e as URLError where e.code == .cancelled {
+                land(nil)
             } catch {
-                card.busy = false
+                news.busy = false
                 // (Failed halfway — the service overloaded, the connection lost —: what came stays, the error under it,
                 // as for an answer cut short. It is not kept. The card was emptied to the error alone, and shrank.)
                 let partial = AI.parse(streamed.withLock { $0 })
-                if !partial.isEmpty {
-                    card.term = partial.term; card.ipa = partial.ipa; card.meaning = partial.meaning
-                    card.sentence = partial.sentence; card.note = partial.note
-                }
-                card.error = (error as? AIError)?.description(for: provider)
+                if !partial.isEmpty { news.answer = partial }
+                news.error = (error as? AIError)?.description(for: provider)
                     ?? (error is URLError ? "Couldn't connect to the internet" : error.localizedDescription)
-                current()?.showAI(card)
+                land(news)
             }
-            if let self, self.tickets[id] == ticket { self.tasks[id] = nil; self.flying[id] = nil }
         }
     }
 }

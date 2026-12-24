@@ -288,9 +288,11 @@ final class DebugChannel {
             let pending = app.popup.isPending
             if a[0] == "key" { app.hover.keyDown() } else if a[0] == "hotkey" { app.panel?.hotKeyPressed() } else { app.hover.mouseDown() }
             write("lookupthen.json", ["pending": pending, "after": app.popup.isPending, "time": Date().timeIntervalSince1970])
-        case "zhstate":   // zhstate → zh.json: which dictionaries have their index of Chinese (terms; -1: not made yet)
+        case "zhstate":   // zhstate → zh.json: which dictionaries have their index of Chinese (terms; -1: not made yet), and
+                          // which of the window's are dictionaries of Chinese words, asked for their own entries ("own")
             let lib = app.library!
             write("zh.json", ["time": Date().timeIntervalSince1970,
+                              "own": lib.panelDictionaries.filter { d in d.kind == .system && d.languages.contains { $0.hasPrefix("zh") } }.map(\.title),
                               "ready": lib.records.filter { $0.kind == .mdict && ($0.inPanel || $0.inPopup) }.map { r -> [String: Any] in
                                   ["title": r.label, "terms": (lib.dictionary(r.id) as? MDictDictionary)?.chineseTerms ?? -1] }])
         case "paneltype": // paneltype [text] — typed into the dictionary window's search field (nothing: emptied; "…": as quoted, spaces too)
@@ -326,6 +328,23 @@ final class DebugChannel {
             pinPointer(at: CGPoint(x: anchor.midX, y: anchor.midY))
             app.hover.debugCapture(text: text, offset: off, anchorAX: CGRect(x: anchor.minX, y: ScreenGeometry.primaryHeight - anchor.maxY, width: 60, height: 16),
                                    moved: parts[0] == "hovermoved", read: parts[0] == "hoverread")
+        case "hoverlines":
+            // hoverlines <left,right,around,column|none> <seconds> [<utf16 offset> <text>] | off — the line of the text
+            // that `hoverread` "reads off the screen" from now on: the sides it was cut at; and what the lines around
+            // its word give when they are read again, <seconds> later (no text: nothing — they are never read).
+            let a = (parts.count > 1 ? parts[1] : "").split(separator: " ", maxSplits: 3).map(String.init)
+            guard a.count >= 2, a[0] != "off", let after = Double(a[1]) else { app.hover.debugLines = nil; return }
+            let sides = Set(a[0].split(separator: ",").map(String.init))
+            let line = CapturedText.Line(minX: 0, maxX: 600, height: 15, cutLeft: sides.contains("left"), cutRight: sides.contains("right"),
+                                         column: sides.contains("column"), cutAround: sides.contains("around"))
+            var wider: CapturedText?
+            if a.count == 4, let offset = Int(a[2]) {
+                // (Read again from side to side: nothing cut.)
+                var w = CapturedText(text: a[3], offset: offset, wordRect: nil, source: .ocr, bundleID: "test")
+                w.line = CapturedText.Line(minX: 0, maxX: 1400, height: 15, cutLeft: false, cutRight: false, column: true)
+                wider = w
+            }
+            app.hover.debugLines = (line, after, wider)
         case "selecttext": // selecttext <text> — the trigger pressed on a selection
             let f = NSScreen.main?.visibleFrame ?? .zero
             pinPointer(at: CGPoint(x: f.midX - 100, y: f.midY + 158))
@@ -365,6 +384,18 @@ final class DebugChannel {
         case "hang":      // hang <seconds> — the main thread answers nothing for that long → hang.json: what it finds when it is back, before anything else runs
             Thread.sleep(forTimeInterval: parts.count > 1 ? Double(parts[1]) ?? 0 : 0)
             write("hang.json", ["free": HotKey.escapeIsFree, "holds": app.popup.holdsEscape, "stalls": HotKey.stalls, "time": Date().timeIntervalSince1970])
+        case "audiostall": // audiostall <seconds> [plays] | off — the system's player answers that late, with no (or that it plays): a sound device that does not start
+            let a = parts.count > 1 ? parts[1].split(separator: " ").map(String.init) : []
+            let seconds = a.first.flatMap { Double($0) } ?? 0, plays = a.contains("plays")
+            if seconds <= 0 {
+                AudioPlayer.start = AudioPlayer.systemStart
+            } else {
+                let late: @Sendable (Data, String?) -> AudioPlayer.Start = { _, _ in
+                    Thread.sleep(forTimeInterval: seconds)
+                    return plays ? AudioPlayer.Start.playing(AudioPlayer.Sound(duration: 0.5) {}) : AudioPlayer.Start.refused
+                }
+                AudioPlayer.start = late
+            }
         case "wedge":     // wedge [off] — as if a recognition were staying out (the app then starts afresh once none of its windows is open)
             OCRCapture.pretendWedged(parts.count < 2 || parts[1] != "off")
         case "stall":     // stall <seconds> — as if a capture had been out for that long without coming back
@@ -390,6 +421,7 @@ final class DebugChannel {
             let r = app.panel?.importWords((parts.count > 1 ? String(parts[1]) : "").split(separator: "|").map { URL(fileURLWithPath: String($0)) }, quiet: true)
             write("words.json", ["found": r?.found ?? -1, "added": r?.added ?? -1, "skipped": r?.skipped ?? -1,
                                  "asked": app.panel?.debugImportAsked ?? [], "keptOnce": app.panel?.debugKeptOnce ?? [],
+                                 "unknown": app.panel?.debugUnknown ?? [],
                                  "unread": app.panel?.debugUnread ?? [],
                                  "time": Date().timeIntervalSince1970])
         case "importlayout": // importlayout lines|columns[,lines|columns…]|ask — how the next imports read a text file that

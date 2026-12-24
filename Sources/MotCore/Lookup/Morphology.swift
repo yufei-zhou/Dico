@@ -206,7 +206,12 @@ public enum Morphology {
         }
 
         let known = irregular[w.lowercased()] ?? irregular[forms[0].lowercased()]   // "qu'il faut", "qu'ils"
-        if let known { addTail(); add(known.form, known.language, primary: true) }
+        // "suis" with what one follows for its object, after "tu", or as a command: suivre's — and être's beside it.
+        if w.lowercased() == "suis", langs.contains("fr"), let context, let cr = contextRange,
+           FrenchForms.suisOfSuivre(FormTags.Around(text: context, range: cr, language: "fr")) {
+            add("suivre", "fr", primary: true, verb: true)
+            add("être", "fr")
+        } else if let known { addTail(); add(known.form, known.language, primary: true) }
         // Letters English never uses: don't analyse "élevé" as English.
         if w.lowercased().unicodeScalars.contains(where: { "àâäçéèêëîïôöûùüÿœæñ".unicodeScalars.contains($0) }) && langs.count > 1 {
             langs.removeAll { $0 == "en" }
@@ -280,6 +285,8 @@ public enum Morphology {
             // go's (E12).
             if langs.contains("en"), !EnglishForms.notForms.contains(lf) {
                 if let verb = FormTags.learnersPast(of: lf) { add(verb, "en") }
+                // (A verb made with an irregular one: its form is not the analysis's to know — "handwrote", "unwound".)
+                EnglishForms.madeBases(of: lf).forEach { add($0, "en") }
                 englishRules(lf).forEach { add($0, "en") }
             }
             if langs.contains("fr") { frenchRules(lf).forEach { add($0, "fr") } }

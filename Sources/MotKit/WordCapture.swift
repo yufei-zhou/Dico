@@ -46,6 +46,59 @@ public struct CapturedText: Sendable, Equatable {
     }
 }
 
+extension CapturedText {
+    /// The sides at which the sentence around the word is known not to be all of the sentence.
+    public struct OpenSides: Equatable, Sendable {
+        public var start = false, end = false
+        public var any: Bool { start || end }
+        public init(start: Bool = false, end: Bool = false) { self.start = start; self.end = end }
+    }
+
+    /// Text read off the screen is what the strip under the pointer showed of the lines: where the sentence around the
+    /// word begins with the text, at a side the reading itself says was cut, its beginning was not read; where it ends
+    /// with the text, with no full stop, at a cut side, its end was not. ("Il faut tenir compte des circonstances avant
+    /// de partir.", read from "compte" on: asked about so, the question was about another expression — the review of
+    /// 002d542, G14.)
+    ///
+    /// Only what the reading says of itself counts (`Line.cutLeft`, `cutRight`, `cutAround`) — and a small letter at
+    /// the head of lines of a column, whose sentence began on a line above the strip. A title, a label, a line of a
+    /// list end without a full stop and are whole. Text an app handed over is whole as it is.
+    public var sentenceOpen: OpenSides {
+        guard source == .ocr, let line else { return OpenSides() }
+        let ns = text as NSString
+        let range = Sentence.range(in: text, offset: offset)
+        guard range.length > 0 else { return OpenSides() }
+        let sentence = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        var open = OpenSides()
+        if ns.substring(to: range.location).allSatisfy(\.isWhitespace) {
+            let small = sentence.first.map { $0.isLetter && $0.isLowercase } ?? false
+            open.start = line.cutLeft || line.cutAround || (line.column && small)
+        }
+        if ns.substring(from: range.location + range.length).allSatisfy(\.isWhitespace) {
+            // (What closes a quotation or a bracket may follow the full stop.)
+            let last = sentence.last { !"»”’\"')]".contains($0) }
+            let ended = last.map { ".!?…。！？:;".contains($0) } ?? false
+            open.end = !ended && (line.cutRight || line.cutAround)
+        }
+        return open
+    }
+
+    /// The sentence around the word, as a question about it carries it: with "…" at a side where it is known not to be
+    /// all of the sentence — who answers is told it is a piece, and so is who reads the answer.
+    public var sentenceAsked: String {
+        let sentence = Sentence.around(text, offset: offset)
+        let open = sentenceOpen
+        guard open.any, !sentence.isEmpty else { return sentence }
+        return (open.start ? "… " : "") + sentence + (open.end ? " …" : "")
+    }
+
+    /// How long a question may wait for the lines around the word to be read again from more of the picture
+    /// (`OCRCapture.fuller`): a second — and up to six where the sentence as first read is known for a piece. (A
+    /// column from side to side of a large window is read three times over: 1.3–5.2 s, the review measured; after a
+    /// second the question went with what the strip had shown.)
+    public var linesPatience: TimeInterval { sentenceOpen.any ? 6 : 1 }
+}
+
 public enum CaptureResult: Sendable {
     case text(CapturedText)
     /// The point is over a password field: never read it.

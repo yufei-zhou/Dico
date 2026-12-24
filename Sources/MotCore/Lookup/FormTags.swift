@@ -253,8 +253,32 @@ enum EnglishForms {
     undergo underwent undergone,understand understood understood,undertake undertook undertaken,undo undid undone,\
     uphold upheld upheld,upset upset upset,wake woke woken,wear wore worn,weave wove woven,weep wept wept,win won won,\
     wind wound wound,withdraw withdrew withdrawn,withhold withheld withheld,withstand withstood withstood,wring wrung wrung,\
-    write wrote written
+    write wrote written,forsake forsook forsaken,smite smote smitten,sneak sneaked/snuck sneaked/snuck,\
+    plead pleaded/pled pleaded/pled
     """
+
+    /// Verbs made of a word and an irregular verb, conjugated as that verb is: "babysit" (babysat), "proofread" (proofread),
+    /// "troubleshoot" (troubleshot), "handwrite", "breastfeed", "forgo" (forwent, forgone), "partake". A list — the first
+    /// part, then the verb —, for nothing in the spelling tells them from the words that only end so, or are regular all
+    /// the same: "visit" is no sitting and "target" no getting, "thread", "dread" and "bread" no reading; "highlight",
+    /// "grandstand", "welcome" are made of an irregular verb and have highlighted, grandstanded, welcomed; "podcasted" and
+    /// "telecasted" are in use. (None was known: "babysitted" was babysit's past tense on a page that says "babysat", and
+    /// "babysat" only "a form of" it — the review of 002d542, G03.)
+    static let compounds: [String: (prefix: String, core: String)] = {
+        let list = """
+        baby sit,house sit,proof read,lip read,sight read,trouble shoot,hand write,type write,ghost write,sky write,co write,\
+        breast feed,spoon feed,bottle feed,force feed,for go,for swear,for bear,for do,par take,off set,in set,type set,\
+        sub let,in lay,way lay,gain say,nay say,sooth say,brow beat,spell bind,jail break,house break,back slide,\
+        cross breed,in breed,inter breed,inter weave,inter cut,cross cut,back bite,frost bite,ham string,counter sink,\
+        sight see,type cast
+        """
+        var m: [String: (prefix: String, core: String)] = [:]
+        for pair in list.split(separator: ",") {
+            let p = pair.split(separator: " ").map(String.init)
+            if p.count == 2 { m[p[0] + p[1]] = (p[0], p[1]) }
+        }
+        return m
+    }()
 
     /// Each irregular verb's past tenses and past participles, as `verbs` lists them ("go": went; gone).
     static let parts: [String: (past: [String], participle: [String])] = {
@@ -274,12 +298,21 @@ enum EnglishForms {
                                         "kneeled", "leaded", "lied", "lighted", "quitted", "ridded", "ringed", "shined", "slayed",
                                         "speeded", "spitted", "stringed", "strived", "teared", "treaded", "waked", "weaved", "winded"]
 
+    /// Those of `inUseToo` that are another verb's, or a word of their own — "winded" (out of breath), "lied" (told a lie),
+    /// "flied" (a ball, out), "stringed" (an instrument) —, which a verb made with the irregular one does not have:
+    /// "unwinded", "underlied", "overflied", "restringed" are learners'.
+    static let ofAnotherVerb: Set<String> = ["flied", "lied", "stringed", "winded"]
+
     /// An irregular verb's past made as a regular one's: "catched", "goed", "writed", "swimmed" — a learner's, and no form
     /// of the verb. (Not "dreamed", "learned", which `verbs` lists, nor those `inUseToo` names.) A prefixed verb's as its
     /// core's: "retaked" as "taked", "overeated" as "eated".
     static func regularized(_ f: String, base b: String) -> Bool {
         if parts[b] == nil, let (p, core) = prefixed(b) {
-            return f.hasPrefix(p) && regularized(String(f.dropFirst(p.count)), base: core)
+            guard f.hasPrefix(p) else { return false }
+            let rest = String(f.dropFirst(p.count))
+            // (Another verb's past is not the made one's: "winded" is of the wind that leaves one out of breath, and
+            // "unwinded" of none — unwound.)
+            return regularized(rest, base: core) || (ofAnotherVerb.contains(rest) && regular(rest, base: core) == ["past historic participle"])
         }
         guard parts[b] != nil, !inUseToo.contains(f), !(irregular[f] ?? []).contains(where: { $0.base == b }) else { return false }
         return regular(f, base: b) == ["past historic participle"]
@@ -288,15 +321,21 @@ enum EnglishForms {
     /// The prefixes an irregular verb takes and stays irregular with: "retake" (retook, retaken), "overeat", "oversleep",
     /// "outdo", "misread", "foretell", "unwind", "beget". (Not known, "retaked" was retake's past tense, "overeated"
     /// overeat's — while the page under it said "retook": the review of 9dcfabb, F02.)
-    static let prefixes = ["over", "under", "out", "mis", "fore", "with", "re", "un", "be", "up"]
+    static let prefixes = ["over", "under", "out", "mis", "fore", "with", "pre", "re", "un", "be", "up"]
     /// Verbs of their own, regular, that are made so: "relay" (relayed), "belay", "retread" (a tyre: retreaded), "behave",
-    /// "output" (outputted).
-    static let regularOfTheirOwn: Set<String> = ["relay", "belay", "retread", "behave", "output"]
+    /// "output" (outputted), "belie" (belied: of the lie one tells).
+    static let regularOfTheirOwn: Set<String> = ["relay", "belay", "retread", "behave", "output", "belie"]
 
-    /// An irregular verb with a prefix, and its core: "retake" — re, take. Nil for one `verbs` lists itself ("undertake"),
-    /// and for those `regularOfTheirOwn` names.
+    /// An irregular verb with a prefix, and its core: "retake" — re, take; one of `compounds` ("babysit": baby, sit); one
+    /// written with a hyphen, which says where the verb begins ("spoon-feed": spoon-, feed; "re-lay", which has re-laid
+    /// where "relay" has relayed). Nil for one `verbs` lists itself ("undertake"), and for those `regularOfTheirOwn` names.
     static func prefixed(_ b: String) -> (prefix: String, core: String)? {
         guard parts[b] == nil, !regularOfTheirOwn.contains(b) else { return nil }
+        if let made = compounds[b] { return made }
+        if let hyphen = b.lastIndex(of: "-") {
+            let core = String(b[b.index(after: hyphen)...])
+            return parts[core] != nil ? (String(b[...hyphen]), core) : nil
+        }
         for p in prefixes where b.hasPrefix(p) {
             let core = String(b.dropFirst(p.count))
             if core.count >= 2, parts[core] != nil { return (p, core) }
@@ -375,9 +414,30 @@ enum EnglishForms {
                 add(f, base, a && b ? "past historic participle" : a ? "past" : "past participle")
             }
         }
+        // (A made verb's, as its core's: "babysat" is babysit's, "forwent" forgo's, "handwritten" handwrite's.)
+        for (base, made) in compounds.sorted(by: { $0.key < $1.key }) {
+            for (f, entries) in m.sorted(by: { $0.key < $1.key }) {
+                for e in entries where e.base == made.core { add(made.prefix + f, base, e.tags) }
+            }
+        }
         for (f, b, t) in others { add(f, b, t) }
         return m
     }()
+
+    /// The verbs made with an irregular one that a word is a past tense or a participle of, which the analysis of the
+    /// word may not know: "handwrote" is handwrite's, "unwound" unwind's, "re-laid" re-lay's.
+    static func madeBases(of form: String) -> [String] {
+        var out = (irregular[form] ?? []).filter { compounds[$0.base] != nil && $0.tags.contains("past") }.map(\.base)
+        var firsts = prefixes
+        if let hyphen = form.lastIndex(of: "-") { firsts.insert(String(form[...hyphen]), at: 0) }
+        for p in firsts where form.hasPrefix(p) {
+            for core in verbBases(of: String(form.dropFirst(p.count))) where parts[core] != nil {
+                let base = p + core
+                if let made = prefixed(base), made.prefix == p, made.core == core, !out.contains(base) { out.append(base) }
+            }
+        }
+        return out
+    }
 
     static let vowels: Set<Character> = ["a", "e", "i", "o", "u"]
 
@@ -793,6 +853,146 @@ enum FrenchForms {
         if let analysed, !agreeing(analysed.lowercased()).isEmpty { return nil }
         let found = commonVerbs.map { ($0, agreeing($0)) }.filter { !$0.1.isEmpty }
         return (found.first { $0.1.contains { $0.contains("present indicative") } } ?? found.first)?.0
+    }
+
+    // MARK: "suis": être's or suivre's
+
+    /// Things one follows, whoever says so: a course, advice, a road, the news. (Not what a person may be said to be —
+    /// "Je suis le guide", "Je suis un exemple pour eux" are not told from their words.)
+    static let followed: Set<String> = [
+        "cours", "formation", "stage", "cursus", "étude", "séminaire", "atelier", "mooc", "enseignement", "leçon", "conférence",
+        "programme", "module", "entraînement", "régime", "traitement", "thérapie", "cure", "procédure", "protocole", "recette",
+        "méthode", "notice", "tutoriel", "instruction", "consigne", "conseil", "recommandation", "directive", "ordre", "règle",
+        "règlement", "indication", "prescription", "panneau", "flèche", "balisage", "signalisation", "itinéraire", "parcours",
+        "piste", "sentier", "chemin", "route", "voie", "trace", "actualité", "info", "information", "série", "feuilleton",
+        "émission", "match", "championnat", "tournoi", "podcast", "débat", "procès", "affaire", "dossier", "tendance", "mode",
+        "mouvement",
+    ]
+    /// … and what is followed where it is said whose or which it is ("Je suis ton exemple", "Je suis cette page") — with
+    /// "un", "le", a person may be it ("Je suis un exemple pour eux", "Je suis une page blanche").
+    static let followedOfTheirs: Set<String> = [
+        "exemple", "avis", "idée", "cœur", "instinct", "intuition", "logique", "raisonnement", "regard", "compte", "page",
+        "chaîne", "blog", "fil", "lien", "carrière", "travail", "progrès", "évolution", "progression", "aventure", "histoire",
+        "rythme", "cadence",
+    ]
+    /// Nouns of time, which after "les", "tous les", "ce", "chaque" say when, and are no object: "Je suis tous les jours
+    /// au bureau", "Je suis ces temps-ci très pris", "Je suis le lundi à Lyon".
+    static let times: Set<String> = [
+        "jour", "jours", "matin", "matins", "soir", "soirs", "nuit", "nuits", "semaine", "semaines", "mois", "an", "ans", "année",
+        "années", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche", "lundis", "mardis", "mercredis", "jeudis",
+        "vendredis", "samedis", "dimanches", "week", "weekend", "weekends", "temps", "heure", "heures", "minute", "minutes", "fois",
+        "après", "midi", "moment", "moments", "instant", "instants", "été", "hiver", "printemps", "automne", "quarts", "journée",
+        "journées", "soirée", "soirées", "matinée", "matinées", "siècle", "trimestre", "semestre",
+    ]
+    /// Adjectives that stand before their noun, and words of how many.
+    static let beforeNouns: Set<String> = [
+        "bon", "bonne", "bons", "bonnes", "grand", "grande", "grands", "grandes", "petit", "petite", "petits", "petites", "nouveau",
+        "nouvel", "nouvelle", "nouveaux", "nouvelles", "premier", "première", "premiers", "premières", "dernier", "dernière",
+        "derniers", "dernières", "prochain", "prochaine", "prochains", "prochaines", "même", "mêmes", "autre", "autres", "long",
+        "longue", "longs", "longues", "court", "courte", "excellent", "excellente", "excellents", "excellentes", "vrai", "vraie",
+        "seul", "seule", "seuls", "seules", "second", "seconde", "deuxième", "troisième", "ancien", "ancienne", "anciens", "anciennes",
+        "vieux", "vieil", "vieille", "vieilles", "jeune", "jeunes", "beau", "bel", "belle", "beaux", "belles", "gros", "grosse",
+        "double", "simple", "strict", "stricte", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "quelques",
+        "différents", "différentes", "divers", "diverses", "nombreux", "nombreuses",
+    ]
+    /// Words between a verb and its object that are not it: "Je ne suis pas les cours", "Je suis toujours tes conseils".
+    static let asides: Set<String> = [
+        "pas", "plus", "jamais", "guère", "point", "toujours", "souvent", "encore", "aussi", "déjà", "bien", "vraiment", "parfois",
+        "rarement", "actuellement", "régulièrement", "attentivement", "scrupuleusement", "fidèlement", "également", "simplement",
+        "seulement", "juste", "maintenant", "désormais", "donc", "alors", "ensuite", "enfin", "ici", "là",
+    ]
+    /// How one follows a person, said after "je te suis", "je le suis": "partout", "de près", "des yeux", "sur Instagram".
+    static let trails: [[String]] = [["partout"], ["de", "près"], ["de", "loin"], ["des", "yeux"], ["du", "regard"], ["à", "la", "trace"],
+                                     ["sur"], ["jusqu'"], ["jusque"], ["pas", "à", "pas"]]
+
+    private enum Determiner { case several, theirs, the, some, of }
+    private static let objectDeterminers: [String: Determiner] = {
+        var m: [String: Determiner] = [:]
+        for w in ["les", "mes", "tes", "ses", "nos", "vos", "leurs", "ces"] { m[w] = .several }
+        for w in ["mon", "ma", "ton", "ta", "son", "sa", "notre", "votre", "leur", "ce", "cet", "cette"] { m[w] = .theirs }
+        for w in ["le", "la", "l'"] { m[w] = .the }
+        for w in ["un", "une", "des", "plusieurs", "quelques", "chaque", "certains", "certaines", "deux", "trois", "quatre", "cinq"] { m[w] = .some }
+        for w in ["de", "d'"] { m[w] = .of }
+        return m
+    }()
+
+    /// "suis" is être's for "je", and suivre's for "je", for "tu" and where it commands. Whose, as far as its sentence
+    /// says: suivre's where "tu" is its subject or it commands ("Tu suis la route", "Suis-moi !", "toi qui suis les
+    /// cours" — être has no such form); and after "je", where it has what one follows for its object: several things
+    /// ("Je suis les instructions", "Je suis tes conseils" — one person is not several), "la" or "les" before it ("Je les
+    /// suis de près"), "te" or "vous" and nothing more ("Je te suis."), or a thing that is followed ("Je suis un cours
+    /// de français", "Je ne suis pas de régime"). Where it does not say — "Je suis le guide" —, it is not told: être's,
+    /// far more often, as before.
+    static func suisOfSuivre(_ around: FormTags.Around) -> Bool {
+        let analyses = narrowed(FrenchVerbs.tags(of: "suis", infinitive: "suivre"), around: around)
+        guard !analyses.isEmpty else { return false }
+        if analyses.allSatisfy({ $0.contains("second-person") }) { return true }
+        guard analyses.allSatisfy({ $0.contains("first-person") }) else {
+            // Nothing says whose: "toi qui suis les cours" — and "moi qui suis…", which is être's.
+            let b = around.before(2)
+            return b.first == "qui" && b.dropFirst().first == "toi"
+        }
+        // The rest of its clause, in its words; the subject joined after it is none of them ("Suis-je les consignes ?").
+        var rest = around.sentenceAfter
+        if let cut = rest.firstIndex(where: { ",;:()«»\"“”".contains($0) }) { rest = String(rest[..<cut]) }
+        var ws = FormTags.Around.words(in: rest)
+        if invertedSubject(around) != nil, !ws.isEmpty { ws.removeFirst() }
+        // The pronouns between "je" and the verb, nearest first.
+        var pronouns: [String] = []
+        let before = around.before(6, clause: true)
+        if let je = before.firstIndex(where: { $0 == "je" || $0 == "j'" }), before[..<je].allSatisfy({ clitics.contains($0) || $0 == "nous" || $0 == "vous" }) {
+            pronouns = Array(before[..<je])
+        }
+        func begins(_ words: ArraySlice<String>, with trail: [String]) -> Bool { words.count >= trail.count && Array(words.prefix(trail.count)) == trail }
+        if !pronouns.filter({ $0 != "ne" && $0 != "n'" }).isEmpty {
+            // "Je me suis levé", "J'y suis", "J'en suis sûr": être's.
+            if pronouns.contains(where: { ["me", "m'", "y", "en", "se", "s'", "lui", "leur", "nous"].contains($0) }) { return false }
+            if pronouns.contains("la") || pronouns.contains("les") { return true }
+            var k = 0
+            while k < ws.count, negations.contains(ws[k]) { k += 1 }
+            let said = ws[k...]
+            // "Je te suis.", "Je vous suis partout" — not "Je vous suis reconnaissant", "Je le suis." (so I am).
+            if pronouns.contains("te") || pronouns.contains("t'") || pronouns.contains("vous") {
+                return said.isEmpty || trails.contains { begins(said, with: $0) } || said.first == "depuis"
+            }
+            if pronouns.contains("le") { return trails.contains { begins(said, with: $0) } }
+            return false
+        }
+        var k = 0, denied = false
+        while k < ws.count {
+            if asides.contains(ws[k]) { denied = denied || negations.contains(ws[k]); k += 1; continue }
+            if k + 1 < ws.count, ws[k] == "de", ws[k + 1] == "près" { k += 2; continue }
+            // What it is said of: a determiner, the adjectives that stand before a noun, the noun.
+            var j = k
+            if ws[j] == "tous" || ws[j] == "toutes" || ws[j] == "tout" || ws[j] == "toute" { j += 1 }
+            guard j < ws.count, let kind = objectDeterminers[ws[j]] else { return false }
+            j += 1
+            while j < ws.count, beforeNouns.contains(ws[j]) { j += 1 }
+            guard j < ws.count else { return false }
+            let head = ws[j]
+            // When it is: "tous les jours", "ce matin", "ces temps-ci" — and the object may follow ("Je suis cette année
+            // des cours du soir").
+            if times.contains(head), kind != .of {
+                k = j + 1
+                if k < ws.count, ws[k] == "ci" || ws[k] == "là" { k += 1 }
+                continue
+            }
+            let one = followed.contains(head) ? head : ["s", "x"].contains(String(head.suffix(1))) ? String(head.dropLast()) : head
+            switch kind {
+            case .several: return true
+            case .theirs: return followed.contains(one) || followedOfTheirs.contains(one)
+            case .some: return followed.contains(one)
+            case .the:
+                // ("Je suis le chemin, la vérité et la vie": what one is, said one after the other.)
+                guard followed.contains(one) else { return false }
+                let listed = j + 1 < ws.count ? ws[j + 1] == "et" : around.sentenceAfter.contains(head + ",")
+                return !listed
+            case .of:
+                // "Je ne suis pas de régime", "Je ne suis plus de cours" — not "Je ne suis pas de ton avis".
+                return denied && j == k + 1 && followed.contains(one)
+            }
+        }
+        return false
     }
 
     /// The word follows its subject or an auxiliary, pronouns and "ne … pas" between at most ("J'ai EU tort", "Il USA de

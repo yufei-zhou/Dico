@@ -410,9 +410,9 @@ case "replaygrid":
         }
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var out: (word: CapturedText?, lines: [CGRect]?) = (nil, nil)
-        nonisolated(unsafe) let input = image
-        nonisolated(unsafe) let rows = alreadyRead
-        nonisolated(unsafe) let asked = helper
+        let input = image
+        let rows = alreadyRead
+        let asked = helper
         Task.detached {
             let r = await asked.reading(in: input, covering: region, at: p, languages: codes, cut: cut, sides: sides, alreadyRead: rows, tallest: tallest)
             if case .word(let c) = r.outcome { out = (c, nil) } else { out = (nil, r.lines) }
@@ -673,7 +673,7 @@ case "stress":
         guard mode.contains("async") else { return OCRCapture.debugLines(in: image, size: size, languages: langs) }
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var out: [(text: String, box: CGRect)]?
-        nonisolated(unsafe) let input = image
+        let input = image
         Task.detached {
             out = await OCRCapture.debugLinesAsync(in: input, size: size, languages: langs)
             done.signal()

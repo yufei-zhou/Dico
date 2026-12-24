@@ -771,7 +771,7 @@ final class HoverController {
         let language = ArticleView.askedLanguage(of: result)
         let task: (CapturedText) -> AI.Task = { c in
             let sentence = Sentence.around(c.text, offset: c.offset)
-            return .word(asked, sentence: Sentence.wordCount(sentence) >= 3 ? sentence : nil, language: language)
+            return .word(asked, sentence: Sentence.wordCount(sentence) >= 3 ? c.sentenceAsked : nil, language: language)
         }
         // (The pointer moved here with the key held: asked only once the word has stayed. Words it passes over are not.)
         display(result, anchor: anchor, key: key, capture: c, context: context, ai: task(c), top: true, widen: task,
@@ -966,7 +966,15 @@ final class HoverController {
         startWatchdog()
         guard let task, let assistant else { popup.show(result, anchor: anchor, empty: empty); return }
         popup.show(result, anchor: anchor, empty: empty, ai: assistant.placeholder(for: task, top: top))
-        guard top else { assistant.ask(task, in: popup.article); return }
+        guard top else {
+            guard let capture, let widen else { assistant.ask(task, in: popup.article); return }
+            // (A word no dictionary has: the popup is up; its question goes with the lines around the word read in full.)
+            withItsLines(capture) { [weak self] wider in
+                guard let self, self.currentKey == key, self.popup.isVisible || self.popup.isPending, self.showsPresented else { return }
+                assistant.ask(widen(wider), in: self.popup.article)
+            }
+            return
+        }
         // The entries are there at once, with the room for the answer above them. The question goes when the key
         // has been down long enough not to be a shortcut (and the word shown long enough, where the pointer moved
         // onto it), and with the lines around the word read in full.
@@ -1062,7 +1070,8 @@ final class HoverController {
     /// `moved`: as if the pointer had moved onto the word with the key held (not pressed on it).
     /// `read`: as if read off a picture of the screen (text recognition), not handed over by the app.
     func debugCapture(text: String, offset: Int, anchorAX: CGRect, moved: Bool = false, read: Bool = false) {
-        let c = CapturedText(text: text, offset: offset, wordRect: anchorAX, source: read ? .ocr : .accessibility, bundleID: "test")
+        var c = CapturedText(text: text, offset: offset, wordRect: anchorAX, source: read ? .ocr : .accessibility, bundleID: "test")
+        if read, let debugLines { c.line = debugLines.line }
         busy = true; busySince = Date()
         lookup(c, engine: engine, captureTime: 0,
                context: Context(point: pointer(), dicts: library.popupDictionaries, force: !moved, fresh: !moved, tag: press, inPlace: false,
@@ -1072,6 +1081,10 @@ final class HoverController {
     /// Tests: every reading of the screen comes back this much later (the pointer on a picture, read off the screen:
     /// up to a second).
     var debugCaptureDelay: TimeInterval = 0
+
+    /// Tests: the line that text "read off the screen" (`debugCapture(read:)`) is taken to be on — the sides it was cut
+    /// at —, and what the lines around its word give when they are read again, and how long that takes.
+    var debugLines: (line: CapturedText.Line, after: TimeInterval, wider: CapturedText?)?
 
     /// Tests: as if a capture had been out for `seconds` without coming back.
     func debugStall(for seconds: TimeInterval) {
@@ -1256,15 +1269,16 @@ final class HoverController {
             display(shown, anchor: anchor, key: key, capture: c, context: context, empty: self.notFound)
             return true
         }
-        func task(_ c: CapturedText) -> AI.Task {
+        let task: (CapturedText) -> AI.Task = { c in
             let sentence = Sentence.around(c.text, offset: c.offset)
-            return .word(word, sentence: Sentence.wordCount(sentence) >= 3 ? sentence : nil)
+            return .word(word, sentence: Sentence.wordCount(sentence) >= 3 ? c.sentenceAsked : nil)
         }
         if context.fresh || context.force {
-            withItsLines(c) { [weak self] wider in
-                guard let self else { return }
-                self.display(shown, anchor: anchor, key: key, capture: c, context: context, ai: task(wider), empty: self.notFound)
-            }
+            // The popup does not wait for the lines around the word: it is up with the room for the answer, and the
+            // question goes once they are read (`present`). (It waited with them — up to a second; a sentence known for
+            // a piece is now waited for longer than a popup may be: G14.)
+            startLines(c)
+            display(shown, anchor: anchor, key: key, capture: c, context: context, ai: task(c), empty: notFound, widen: task)
         } else {
             // The pointer moved here with the key held: ask only if it rests on the word.
             let point = context.point
@@ -1273,10 +1287,7 @@ final class HoverController {
                     guard let self, context.tag == self.press, !self.interrupted, self.heldSince != nil else { return }
                     let now = self.pointer()
                     guard hypot(now.x - point.x, now.y - point.y) < 6 else { return }
-                    self.withItsLines(c) { [weak self] wider in
-                        guard let self, context.tag == self.press, !self.interrupted else { return }
-                        self.present(shown, anchor: anchor, key: key, capture: c, ai: task(wider), empty: self.notFound)
-                    }
+                    self.present(shown, anchor: anchor, key: key, capture: c, ai: task(c), empty: self.notFound, widen: task)
                 }
             }
         }
@@ -1292,13 +1303,33 @@ final class HoverController {
         guard c.source == .ocr, c.line != nil else { then(c); return }
         let ocr = self.ocr
         let asked = Date()
+        // No longer than a question may wait: a second — after that the lines are as they were first read. Where the
+        // sentence so read is known for a piece (the strip cut it: "compte des circonstances avant de partir." of "Il
+        // faut tenir compte…"), up to six: the question would be about another thing than the sentence, and asked again
+        // with the lines read it would be a second answer to pay for. Still a piece after that, it is asked as one,
+        // marked "…" (`CapturedText.sentenceAsked`). (The review of 002d542, G14.)
+        let patience = c.linesPatience
+        let stand = debugLines
         Task { @MainActor [weak self] in
-            // (No longer than a question may wait: after that the lines are as they were first read.)
-            let wider = await ocr.fuller(for: c, patience: 1)
+            let wider: CapturedText?
+            if let stand {
+                try? await Task.sleep(nanoseconds: UInt64(min(patience, stand.after) * 1_000_000_000))
+                wider = stand.after <= patience ? stand.wider : nil
+            } else {
+                wider = await ocr.fuller(for: c, patience: patience)
+            }
             self?.onTrace?(["lines": wider == nil ? "as first read" : "read again", "linesMs": Date().timeIntervalSince(asked) * 1000,
-                            "word": c.word?.text ?? "", "sentence": Sentence.around((wider ?? c).text, offset: (wider ?? c).offset)])
+                            "word": c.word?.text ?? "", "sentence": (wider ?? c).sentenceAsked, "patience": patience])
             then(wider ?? c)
         }
+    }
+
+    /// The lines around a word begin to be read again, for a question that is about to be asked about it: whoever
+    /// waits for them later (`withItsLines`) waits for this reading.
+    private func startLines(_ c: CapturedText) {
+        guard c.source == .ocr, c.line != nil, debugLines == nil else { return }
+        let ocr = self.ocr
+        Task { _ = await ocr.fuller(for: c, patience: 0) }
     }
 
     /// The trigger key pressed again on the word the popup shows (or on an empty part of the
@@ -1314,19 +1345,31 @@ final class HoverController {
             lines = wider
             waiting?()
         }
+        // (An expression's entry — "look forward to", read at "forward": the expression is asked about, as the
+        // page's title says and as the answer that comes by itself is. Asked about "forward" alone, the answer was
+        // about another thing than the page.)
+        let target = shown.headword.contains(" ") && !LookupResult.isPageName(shown.headword) ? shown.headword
+            : Self.asked(word.text, shown: shown)
+        /// The room for the answer is up, the question not yet asked: the lines are being waited for.
+        var held = false
         let ask = { [weak self] in
             guard let self, self.popup.isVisible, self.popup.result?.headword == shown.headword, let c = lines else { return }
-            let sentence = Sentence.around(c.text, offset: c.offset)
-            guard Sentence.wordCount(sentence) >= 3 else { return }
-            // (An expression's entry — "look forward to", read at "forward": the expression is asked about, as the
-            // page's title says and as the answer that comes by itself is. Asked about "forward" alone, the answer was
-            // about another thing than the page.)
-            let target = shown.headword.contains(" ") && !LookupResult.isPageName(shown.headword) ? shown.headword
-                : Self.asked(word.text, shown: shown)
-            assistant.ask(.context(target, sentence: sentence), in: self.popup.article, top: true)
+            guard Sentence.wordCount(Sentence.around(c.text, offset: c.offset)) >= 3 else {
+                // (Read again, no sentence around it after all: nothing is asked, and the room held for an answer goes.)
+                if held { self.popup.article.showAI(nil) }
+                return
+            }
+            assistant.ask(.context(target, sentence: c.sentenceAsked), in: self.popup.article, top: true)
         }
-        let whenRead = { (then: @escaping @MainActor () -> Void) in
-            if lines != nil { then() } else { waiting = then }
+        let whenRead = { [weak self] (then: @escaping @MainActor () -> Void) in
+            if lines != nil { then(); return }
+            waiting = then
+            // The lines are not read yet — a sentence known for a piece is waited for, for seconds —: the card is up
+            // meanwhile, as for a question on its way.
+            guard let self, self.popup.isVisible, self.popup.result?.headword == shown.headword,
+                  Sentence.wordCount(Sentence.around(c.text, offset: c.offset)) >= 3 else { return }
+            held = true
+            self.popup.article.showAI(assistant.placeholder(for: .context(target, sentence: c.sentenceAsked), top: true))
         }
         if context.force { whenRead(ask); return }
         let wait = heldSince.map { max(0, Self.askDelay - Date().timeIntervalSince($0)) } ?? 0

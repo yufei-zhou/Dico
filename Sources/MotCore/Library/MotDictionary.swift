@@ -283,6 +283,12 @@ public class MotDictionary: @unchecked Sendable {
     /// Entries matching a word, exact spellings first.
     public func entries(for word: String, accents: AccentMatch = .typed) -> [IndexEntry] { [] }
     public func contains(_ word: String) -> Bool { !entries(for: word, accents: .loose).isEmpty }
+    /// Whether one of its keys is written as this is, marks and all, whatever its capitals ("Bonne chance!",
+    /// "account for sth (to sb)"): `contains` asks by the letters, and finds "Tant pis!" for "tant pis".
+    public func writes(_ written: String) -> Bool {
+        let key = Fold.key(written)
+        return entries(for: written, accents: .exact).contains { Fold.key(Fold.punctuation($0.key)) == key }
+    }
     public func article(for entry: IndexEntry, depth: Int = 0) -> Article? { nil }
     /// Resource bytes by path as referenced in an article.
     public func resource(_ rawPath: String) -> Data? { nil }
@@ -290,6 +296,9 @@ public class MotDictionary: @unchecked Sendable {
     public func keys(withPrefix prefix: String, limit: Int) -> [String] { [] }
     /// Headwords whose entries give this Chinese word for theirs (see `ChineseIndex`).
     public func headwords(forChinese word: String, limit: Int) -> [ChineseIndex.Hit] { [] }
+    /// A dictionary of Chinese words says, in its own entry for the word, that it is the name of a thing (a noun). nil:
+    /// it has no entry for the word — a dictionary that explains other languages' words has none.
+    public func namesAThing(chinese word: String) -> Bool? { nil }
     /// What a list's row says beside the word, from the index of the dictionary's Chinese: its first senses' Chinese.
     public func chineseLine(of word: String) -> String? { nil }
     /// Base forms this dictionary's data records for an inflected form (accents must agree).
@@ -579,6 +588,9 @@ public final class MDictDictionary: MotDictionary, @unchecked Sendable {
             var a = article
             // Several keys can lead to one record.
             guard !result.contains(where: { $0.entry.offset == a.entry.offset }) else { return }
+            // An entry reached by its own headword is the entry, not a place inside it: "big deal" is not the idiom its
+            // entry heads "big deal!".
+            if a.anchor != nil, Fold.key(a.headword) == Fold.key(word) { a.anchor = nil }
             // An expression explained inside the entry of one of its words: where.
             if a.anchor == nil, word.contains(" "), Fold.key(a.headword) != Fold.key(word), OxfordPages.marks(a.html) {
                 a.anchor = OxfordPages.anchor(for: word, in: a.html)
@@ -597,6 +609,8 @@ public final class MDictDictionary: MotDictionary, @unchecked Sendable {
         var exact: [(key: String, anchor: String?)] = []
         var forms: [(key: String, anchor: String?)] = []
         var words: [(key: String, anchor: String?)] = []
+        // The entries the word's own records are, or lead straight to.
+        var pages: [Article] = []
         for e in entries(for: word, accents: accents) {
             guard let (entry, text) = record(for: e) else { continue }
             if OxfordPages.marks(text), OxfordPages.isList(text) {
@@ -609,17 +623,27 @@ public final class MDictDictionary: MotDictionary, @unchecked Sendable {
                 }
                 words += listed(in: text, for: word).map { ($0.key, nil) }
             } else if let a = page(entry, text) {
-                add(a)
+                pages.append(a)
             }
         }
+        // The word's own entry first; then, of an expression, where the dictionary says it is explained — before an
+        // entry its records lead to whole (that of one of its words, which shows it too, further down: "look like sth the
+        // cat brought/dragged in" opened cat's entry at its top, and was read as cat); then those; then the list's.
+        let explained = !exact.isEmpty || !forms.isEmpty
+        for a in pages where !explained || Fold.key(a.headword) == Fold.key(word) { add(a) }
         var opened = 0
-        for t in exact + forms + words where opened < 8 {
-            guard let target = entries(for: t.key, accents: .loose).first, var a = article(for: target) else { continue }
-            if let anchor = t.anchor, !anchor.isEmpty { a.anchor = anchor }
-            let before = result.count
-            add(a)
-            if result.count > before { opened += 1 }
+        func open(_ targets: [(key: String, anchor: String?)]) {
+            for t in targets where opened < 8 {
+                guard let target = entries(for: t.key, accents: .loose).first, var a = article(for: target) else { continue }
+                if let anchor = t.anchor, !anchor.isEmpty { a.anchor = anchor }
+                let before = result.count
+                add(a)
+                if result.count > before { opened += 1 }
+            }
         }
+        open(exact + forms)
+        if explained { for a in pages { add(a) } }
+        open(words)
         return result
     }
 

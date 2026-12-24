@@ -240,6 +240,38 @@ public enum Phrases {
     /// `word` a time `preposition` takes with nothing between (`timesTaken`): the preposition is the time's.
     static func takesTime(_ preposition: String, _ word: String) -> Bool { timesTaken[preposition]?.contains(word) == true }
 
+    /// Days one names by what they are, and what one is away on: "on my birthday", "on two occasions", "on weekdays", "on
+    /// holiday", "on a trip".
+    static let occasions: Set<String> = ["birthday", "anniversary", "holiday", "holidays", "vacation", "occasion", "occasions",
+                                         "weekday", "weekdays", "date", "eve", "schedule", "trip", "journey", "tour", "cruise",
+                                         "honeymoon", "leave"]
+    /// A word of when, whichever preposition it is said with: a day, a month, a feast, a part of the day, an occasion.
+    static let whens: Set<String> = Set(timesTaken.values.joined()).union(timeWords).union(timeUnits).union(occasions)
+    /// What one is on, somewhere: "on the train", "on a bus", "on the third floor", "on the way home", "on the roof" — after
+    /// a verb and its particle, the place a thing happened, not whom it was done to ("He went off on the waiter").
+    static let placesOn: Set<String> = ["train", "bus", "plane", "boat", "ship", "ferry", "flight", "tram", "subway", "metro", "tube",
+                                        "coach", "bike", "bicycle", "motorbike", "floor", "street", "road", "avenue", "corner", "way",
+                                        "roof", "rooftop", "balcony", "terrace", "stage", "platform", "deck", "beach", "island", "farm",
+                                        "campus", "site", "hill", "mountain", "shore", "coast", "ground", "lawn", "porch", "sidewalk",
+                                        "pavement", "bridge", "highway", "motorway", "freeway", "runway", "track", "path", "trail",
+                                        "table", "desk", "shelf", "bed", "sofa", "couch", "wall", "ceiling", "planet", "moon"]
+    /// Whom a thing is done to, said with a word that names no thing: "went off on me", "on someone".
+    static let persons: Set<String> = ["it", "them", "him", "me", "you", "us", "myself", "yourself", "himself", "herself", "itself",
+                                       "ourselves", "themselves", "someone", "somebody", "something", "everything", "everyone",
+                                       "everybody", "anyone", "anybody", "nobody", "people"]
+    static let possessives: Set<String> = ["my", "your", "his", "her", "its", "our", "their"]
+
+    /// French verbs of coming into the world, whose "à" says where or when — "né à Paris", "à la maternité", "à cinq
+    /// heures" — unless a thing one awakens to follows ("né à la musique": naître à).
+    static let birthVerbs: Set<String> = ["naître", "renaître"]
+    /// French: where one is born, lives or stays, and when — after "à" and an article at most.
+    static let frenchPlacesAndTimes: Set<String> = ["maternité", "hôpital", "clinique", "maison", "domicile", "campagne", "ville", "village",
+                                                    "ferme", "étranger", "hôtel", "bord", "mer", "montagne", "capitale", "frontière",
+                                                    "époque", "moment", "heure", "heures", "aube", "aurore", "crépuscule", "midi",
+                                                    "minuit", "terme", "date", "endroit", "lieu"]
+    static let frenchNumerals: Set<String> = ["une", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze",
+                                              "douze", "treize", "quatorze", "quinze", "seize", "vingt", "midi", "minuit"]
+
     /// Words that begin a phrase of when that needs no preposition before it — "every day", "this morning", "next week",
     /// "all the time" —: after a verb, its thing and its particle, the particle is the verb's (the review of 24f0deb, B06).
     /// Not "the" ("in the morning": the particle is a preposition there, the time its own).
@@ -572,7 +604,7 @@ public enum Phrases {
 
         // Pointed at the second of two particles the verb goes with — "turn the lights on and off" at "off" —: the verb's
         // expression with it, as at the verb and the first. (The review of 7fa7382, A08)
-        if let lexicalClass, k >= 4, separable.contains(bare(tokens[k].text).lowercased()), gap(after: k - 1) != nil, gap(after: k - 2) != nil,
+        if lexicalClass != nil, k >= 4, separable.contains(bare(tokens[k].text).lowercased()), gap(after: k - 1) != nil, gap(after: k - 2) != nil,
            ["and", "or"].contains(bare(tokens[k - 1].text).lowercased()), separable.contains(bare(tokens[k - 2].text).lowercased()) {
             let p1 = bare(tokens[k - 2].text).lowercased(), p2 = bare(tokens[k].text).lowercased()
             // (Nothing of a thing's after it: see `ends`. Not one particle said twice: "over and over" is again and again.)
