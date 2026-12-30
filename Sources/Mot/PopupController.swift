@@ -498,7 +498,18 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         onSearch?(text, nil)
     }
 
-    @objc private func askPressed() { if !aiButton.dimmed { aiButton.flash() }; ask() }
+    /// The second click of a double click (or a third).
+    static func isSecondClick(_ e: NSEvent?) -> Bool {
+        guard let e, e.type == .leftMouseUp || e.type == .leftMouseDown else { return false }
+        return e.clickCount > 1
+    }
+
+    @objc private func askPressed() {
+        // (Clicked twice, once asked: the second was the button pressed again on the answer shown.)
+        if Self.isSecondClick(NSApp.currentEvent) { return }
+        if !aiButton.dimmed { aiButton.flash() }
+        ask()
+    }
 
     /// What is typed in the search field when it is not what the popup shows: text on its way to being looked up.
     /// ⌘↩, the AI button and ⌘E are about it, not about the word before. ("apple" looked up, "orange" typed over it:
@@ -624,9 +635,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func controlTextDidEndEditing(_ obj: Notification) {
         debugEndEditings += 1
         // (The quick lookup's rows — its own, or the words that begin as typed — are the box while there is no entry in
-        // it: they stay while it does, whatever ends the field's editing. ↩ with nothing under the field yet: the list
-        // stays until the entry takes its place, rather than the box closing up for a moment in between. The box
-        // closed: they go with it.)
+        // it: they stay while it does, whatever ends the field's editing. The box closed: they go with it.)
         if isQuickBox { return }
         hideSuggestions()
     }
@@ -645,8 +654,15 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             refreshAsk()
             return true
         case #selector(NSResponder.insertNewline(_:)):
-            guard !suggestions.isHidden, let item = suggestions.selectedItem else { return false }
-            pick(item)
+            if !suggestions.isHidden, let item = suggestions.selectedItem { pick(item); return true }
+            // (What is typed, looked up: selected, from its start — and before it is looked up: letters an input method still has
+            // on their way are the text's by then, not typed after it. The editing goes on, as in the window: the system's own ↩
+            // ends it and begins another, and ⌘Z would not bring back the word before. What is typed on from it is taken back
+            // by itself.)
+            textView.selectAll(nil)
+            textView.scrollRangeToVisible(NSRange())
+            textView.breakUndoCoalescing()
+            searchEntered()
             return true
         default:
             return false
@@ -755,7 +771,7 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         switch key {
         case "down": _ = control(searchField, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
         case "up": _ = control(searchField, textView: editor, doCommandBy: #selector(NSResponder.moveUp(_:)))
-        case "enter": if !control(searchField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) { searchEntered() }
+        case "enter": _ = control(searchField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         case "esc": if !dismissSuggestions() { close() }
         // (As the box takes the keys when it opens — without the keys, which a test's windows never take.)
         case "focus": focusField()
@@ -831,7 +847,8 @@ final class PopupController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// from HoverController's key monitor).
     func handleKey(_ e: NSEvent) -> Bool {
         guard e.shortcutModifiers.subtracting(.shift) == .command else { return false }
-        if e.keyCode == 36 || e.keyCode == 76 { ask(); return true }
+        // (Held down, it asks once: the key's own repeats are no second press on the answer shown.)
+        if e.keyCode == 36 || e.keyCode == 76 { if !e.isARepeat { ask() }; return true }
         switch e.shortcutKey {
         case "e": openWeb(); return true
         case "=", "+": article.setScaleStep(article.scaleStep + 1); return true

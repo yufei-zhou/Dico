@@ -3,12 +3,11 @@ import MotKit
 
 /// Where a one-line field's text is in the middle of its box: its line — what the selection's band and the caret
 /// fill — in the middle, as the system's own fields have it, and its letters alone drawn higher than their line: so far
-/// that the word's middle as the eye takes it (`WordMiddle`: its lowercase letters, its capitals where it is all
-/// capitals or figures, its characters where it is Chinese, in between where it is mixed) is in the middle, or its
-/// capitals where it holds a label (a dictionary's name, a placeholder). (A field moved up to put its lowercase letters
-/// in the middle moved its line with them: the selection's blue sat 1.5 pt high in the search field's capsule. And a
-/// word put by its lowercase letters whatever it held stood 1.2 pt high when it was "HIPSTER" — 2.2 pt under the top of
-/// the band of what is selected and 4.5 over its foot.)
+/// that the word's middle as the eye takes it (`WordMiddle`: by its letters and by its outline) is in the middle, or its
+/// capitals' where it holds a label (a dictionary's name, a placeholder). (A field moved up to put its
+/// lowercase letters in the middle moved its line with them: the selection's blue sat 1.5 pt high in the search field's
+/// capsule. And a word put by its lowercase letters whatever it held stood 1.2 pt high when it was "HIPSTER" — 2.2 pt
+/// under the top of the band of what is selected and 4.5 over its foot.)
 enum CentredLine {
     /// The height of the font's line: what the field editor lays out, selects and puts its caret in.
     static func height(_ font: NSFont) -> CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
@@ -63,6 +62,9 @@ class CentredTextField: NSTextField {
     /// own fields have one height for every word, too: a lowercase one stands 1.5 pt low in them.) What was typed comes
     /// to its own middle when it comes anew: with another word, or once the field is shown again (`settle`).
     private var held: CGFloat?
+    /// Where each text typed or typed over stood, for as long as ⌘Z can bring it back. (One that stood at two heights in that
+    /// time — looked up, and typed again later — comes back at the later one.)
+    private var places: [String: CGFloat?] = [:]
     private var measured: (text: String, font: NSFont, letters: CentredLine.Letters, middle: CGFloat)?
 
     private var textFont: NSFont { font ?? .systemFont(ofSize: 13) }
@@ -86,10 +88,11 @@ class CentredTextField: NSTextField {
     var isShown: Bool { window?.isVisible ?? false }
 
     /// Out of sight, what was typed in it comes to its own middle, by all its letters: so it stands when the field is
-    /// shown again.
+    /// shown again — and so does what ⌘Z brings back then.
     func settle() {
-        guard held != nil, !isShown else { return }
+        guard !isShown else { return }
         let before = raise
+        places = [:]
         held = nil
         if raise != before { raiseChanged() }
     }
@@ -104,6 +107,8 @@ class CentredTextField: NSTextField {
     /// chosen for it, where some of its letters are there already (`completing`: "al", then "aller").
     func put(_ text: String, completing: Bool = false) {
         let old = Self.word(shown), new = Self.word(text)
+        // (What the app puts in its place cannot be taken back.)
+        if text != shown { places = [:] }
         held = isShown && !new.isEmpty && (old == new || completing && Self.stays(old, in: new)) ? middle : nil
         super.stringValue = text
         if let editor = currentEditor(), editor.string != text { editor.string = text }
@@ -120,22 +125,47 @@ class CentredTextField: NSTextField {
     }
 
     /// Its editor is about to change what it says: typed, pasted, cut, an input method's text (`composing`: letters on
-    /// their way to characters, written anew whole at each key).
-    fileprivate func typing(over range: NSRange, of old: String, with new: String, composing: Bool) {
+    /// their way to characters, written anew whole at each key). `chosen`: over what is selected, or where the caret is.
+    fileprivate func typing(over range: NSRange, of old: String, with new: String, composing: Bool, chosen: Bool) {
         let before = raise
         let rest = (old as NSString).replacingCharacters(in: range, with: ""), text = (old as NSString).replacingCharacters(in: range, with: new)
         let was = Self.word(old), now = Self.word(text)
-        defer { if raise != before { raiseChanged() } }
+        places[old] = .some(held)
+        defer {
+            places[text] = .some(held)
+            if raise != before { raiseChanged() }
+        }
         // (A label's capitals whatever is typed; nothing left: the next letter begins a text.)
         guard centring == .word, !text.isEmpty else { held = nil; return }
-        if !rest.allSatisfy(\.isWhitespace) || !now.isEmpty && now == was || composing && Self.stays(was, in: now) {
-            // Some of what it shows is still there, or is written again as it was ("p", "pi", "pin"): it stays.
+        // (What was typed is written again: whole, by an input method; with an accent, its key held — "e" is made "é". Not what
+        // is written over it, selected.)
+        let again = held != nil && (!now.isEmpty && now == was || !chosen && (composing || was.count == 1 && now.count == 1) && Self.stays(was, in: now))
+        if again || !rest.allSatisfy(\.isWhitespace) {
+            // Some of what it shows is still there, or what was typed is written again ("p", "pi", "pin"): it stays.
             if held == nil { held = CentredLine.middle(of: old, font: textFont, centring: centring) }
         } else {
-            // A text begins: a letter says where it is to stand (or the characters chosen for some); more than a letter
-            // at once, a paste, is a text whole.
+            // A text begins, whatever the one before it was ("aller" typed over "à", looked up, stood where the "à" had): a
+            // letter says where it is to stand (or the characters chosen for some); more than a letter at once, a paste, is a
+            // text whole.
             held = new.count == 1 || composing ? WordMiddle.typedHeight(of: text, font: textFont) : nil
         }
+    }
+    /// What was typed is taken back, or made again (⌘Z, ⇧⌘Z): it stands where it did. ("NASA", looked up, came back a point too
+    /// high, in the place of the "moon" typed over it.)
+    fileprivate func takenBack(to text: String) {
+        held = places[text] ?? nil
+        raiseChanged()
+    }
+    /// It begins to be typed in: nothing from before can be taken back.
+    fileprivate func typingBegins() { places = [:] }
+    /// Its text is taken away and put in again as it was: it stays where it is.
+    fileprivate func keepingItsPlace(_ change: () -> Void) {
+        let text = shown, place = held
+        change()
+        guard shown == text, held != place else { return }
+        held = place
+        places[text] = .some(place)
+        raiseChanged()
     }
 
     private func raiseChanged() {
@@ -173,7 +203,7 @@ class CentredTextField: NSTextField {
         line.lineBreakMode = .byTruncatingTail
         // (Where a word typed will stand: its first letter's place, a lowercase letter's.)
         let middle = placeholderCentring == .capitals ? CentredLine.middle(of: placeholder, font: font, centring: .capitals)
-            : WordMiddle.containsCJK(placeholder) ? WordMiddle.chineseHeight(font) : font.xHeight / 2
+            : WordMiddle.typedHeight(of: WordMiddle.containsCJK(placeholder) ? placeholder : "", font: font)
         placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .font: font, .foregroundColor: NSColor.placeholderTextColor, .paragraphStyle: line,
             .baselineOffset: CentredLine.raise(middle: middle, font: font, scale: scale)])
@@ -208,15 +238,21 @@ final class CentredTextFieldCell: NSTextFieldCell {
         frame(centring: rect, in: v).insetBy(dx: 0, dy: -Self.room)
     }
 
+    private func begin(in controlView: NSView, with textObj: NSText) {
+        let field = controlView as? CentredTextField
+        (textObj as? RaisedTextView)?.field = field
+        field?.typingBegins()
+    }
+
     override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
-        (textObj as? RaisedTextView)?.field = controlView as? CentredTextField
+        begin(in: controlView, with: textObj)
         super.select(withFrame: editorFrame(centring: rect, in: controlView), in: controlView,
                      editor: textObj, delegate: delegate, start: selStart, length: selLength)
         makeRoom(in: textObj)
     }
 
     override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
-        (textObj as? RaisedTextView)?.field = controlView as? CentredTextField
+        begin(in: controlView, with: textObj)
         super.edit(withFrame: editorFrame(centring: rect, in: controlView), in: controlView,
                    editor: textObj, delegate: delegate, event: event)
         makeRoom(in: textObj)
@@ -278,8 +314,9 @@ final class RaisedTextView: NSTextView, NSTextLayoutManagerDelegate {
     /// (Before the text changes: where it will stand is decided by what is typed over what — `CentredTextField`.)
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
         guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
-        if let replacementString, affectedCharRange.location != NSNotFound, NSMaxRange(affectedCharRange) <= (string as NSString).length {
-            field?.typing(over: affectedCharRange, of: string, with: replacementString, composing: composing || hasMarkedText())
+        if !undoing, let replacementString, affectedCharRange.location != NSNotFound, NSMaxRange(affectedCharRange) <= (string as NSString).length {
+            field?.typing(over: affectedCharRange, of: string, with: replacementString, composing: composing || hasMarkedText(),
+                          chosen: affectedCharRange == selectedRange())
         }
         return true
     }
@@ -293,13 +330,52 @@ final class RaisedTextView: NSTextView, NSTextLayoutManagerDelegate {
         super.insertText(string, replacementRange: replacementRange)
     }
 
+    /// (All of it selected before its letters are chosen — "nihao", ⌘A —: they are no longer its own, and stay. The system
+    /// takes them away and puts them in as a paste.)
+    override func unmarkText() {
+        guard let field, hasMarkedText() else { return super.unmarkText() }
+        field.keepingItsPlace { super.unmarkText() }
+    }
+
+    /// ⌘Z and ⇧⌘Z change the text, and the system's newer editor says nothing of it (macOS 27): the field hears of it from
+    /// here, as of what is typed. (The list and the page stayed those of the word that was taken back.)
+    private var undone: (from: String, said: Bool)?
+    private var undoing: Bool { undoManager.map { $0.isUndoing || $0.isRedoing } ?? false }
+    override func didChangeText() {
+        undone?.said = true
+        super.didChangeText()
+    }
+    private func hearOfUndo() {
+        let center = NotificationCenter.default
+        for name in [NSNotification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange] {
+            center.addObserver(self, selector: #selector(willUndo), name: name, object: nil)
+        }
+        for name in [NSNotification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            center.addObserver(self, selector: #selector(didUndo), name: name, object: nil)
+        }
+    }
+    @objc private func willUndo(_ n: Notification) {
+        undone = n.object as? UndoManager === undoManager && field?.currentEditor() === self ? (string, false) : nil
+    }
+    @objc private func didUndo(_ n: Notification) {
+        guard let undone else { return }
+        self.undone = nil
+        guard undone.from != string else { return }
+        field?.takenBack(to: string)
+        if !undone.said { didChangeText() }
+    }
+
     static func make() -> RaisedTextView {
         let v = RaisedTextView(usingTextLayoutManager: true)
         v.textLayoutManager?.delegate = v
+        v.hearOfUndo()
         v.isFieldEditor = true
         v.isRichText = false
         v.importsGraphics = false
-        v.allowsUndo = true
+        // (`allowsUndo` is the cell's to set: it then gives each editing an undo manager of its own, gone with it — what was
+        // typed is not taken back once the field is left, as in the system's own. Set here, the steps were the window's, and
+        // stayed: a ⌘Z took "moon" out of the "lunar" the app had the field say since, and left an "r"; out of a shorter word
+        // it threw, and ⌘Z did nothing in that window ever after.)
         v.usesFontPanel = false
         v.usesFindBar = false
         v.isContinuousSpellCheckingEnabled = false

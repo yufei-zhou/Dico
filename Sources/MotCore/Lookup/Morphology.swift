@@ -58,21 +58,78 @@ public enum Morphology {
         return verb
     }
 
-    /// The words before a place in its sentence, nearest first, lower case, with what the text uses each as.
-    static func wordsBefore(_ range: Range<String.Index>, in text: String, language: String?, count: Int) -> [(word: String, tag: NLTag?)] {
+    /// The words before a place in its sentence, nearest first, lower case, with what the text uses each as and where it
+    /// begins (UTF-16).
+    static func wordsBefore(_ range: Range<String.Index>, in text: String, language: String?, count: Int,
+                            clause: Bool = false) -> [(word: String, tag: NLTag?, at: Int)] {
         let back = min(160, text.distance(from: text.startIndex, to: range.lowerBound))
         var start = text.index(range.lowerBound, offsetBy: -back)
-        if let cut = text[start..<range.lowerBound].lastIndex(where: { ".!?;:\n".contains($0) }) { start = text.index(after: cut) }
+        if let cut = text[start..<range.lowerBound].lastIndex(where: { ".!?;:\n".contains($0) || (clause && ",，".contains($0)) }) {
+            start = text.index(after: cut)
+        }
         guard start < range.lowerBound else { return [] }
         taggerLock.lock(); defer { taggerLock.unlock() }
         tagger.string = text
         if let language { tagger.setLanguage(NLLanguage(language), range: text.startIndex..<text.endIndex) }
-        var out: [(word: String, tag: NLTag?)] = []
+        var out: [(word: String, tag: NLTag?, at: Int)] = []
         tagger.enumerateTags(in: start..<range.lowerBound, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace, .omitPunctuation]) { tag, r in
-            out.append((String(text[r]).lowercased(), tag))
+            out.append((String(text[r]).lowercased(), tag, r.lowerBound.utf16Offset(in: text)))
             return true
         }
         return Array(out.suffix(count).reversed())
+    }
+
+    /// The rest of a sentence after a piece of it, as the analysis reads it where a pronoun stands for that piece: its words
+    /// and marks in their order, lower case, the mark that ends it with them. After a pronoun the analysis knows a verb
+    /// for what it is that it takes for another word after a noun: "How does it work?" for "How does a credit card work?",
+    /// "We close at six" for "The coffee shops close at six".
+    static func restOfSentence(after piece: NSRange, in text: String, read pronoun: String, language: String) -> [(word: String, tag: NLTag?)] {
+        let ns = text as NSString
+        guard piece.location >= 0, NSMaxRange(piece) <= ns.length else { return [] }
+        let back = Swift.max(0, piece.location - 160), end = NSMaxRange(piece)
+        var head = ns.substring(with: NSRange(location: back, length: piece.location - back))
+        if let cut = head.lastIndex(where: { ".!?;:\n".contains($0) }) { head = String(head[head.index(after: cut)...]) }
+        let tail = upToItsEnd(ns.substring(with: NSRange(location: end, length: Swift.min(240, ns.length - end))))
+        let first = !head.contains(where: \.isLetter)
+        let read = head + (first ? pronoun.prefix(1).uppercased() + pronoun.dropFirst() : pronoun), whole = read + tail
+        taggerLock.lock(); defer { taggerLock.unlock() }
+        tagger.string = whole
+        tagger.setLanguage(NLLanguage(language), range: whole.startIndex..<whole.endIndex)
+        var out: [(word: String, tag: NLTag?)] = []
+        let from = whole.index(whole.startIndex, offsetBy: read.count, limitedBy: whole.endIndex) ?? whole.endIndex
+        // (A hyphen within a word is none of the sentence's marks: "a well-to-do part of town" has no "do".)
+        var reached = from, joined = false
+        tagger.enumerateTags(in: from..<whole.endIndex, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace]) { tag, r in
+            guard r.lowerBound >= from else { return true }
+            let word = String(whole[r]).lowercased().replacingOccurrences(of: "’", with: "'")
+            if r.lowerBound == reached, !out.isEmpty, joined || ["-", "‑"].contains(word) {
+                let next = r.upperBound < whole.endIndex ? whole[r.upperBound] : " "
+                if joined || next.isLetter || next.isNumber {
+                    out[out.count - 1] = (out[out.count - 1].word + word, .adjective)
+                    joined = !joined
+                    reached = r.upperBound
+                    return true
+                }
+            }
+            out.append((word, tag)); joined = false; reached = r.upperBound
+            return true
+        }
+        return out
+    }
+    /// A text up to the end of the sentence it goes on with, its mark with it — not the point of "5.30", "Mr." or "St. James".
+    static func upToItsEnd(_ s: String) -> String {
+        var i = s.startIndex
+        while i < s.endIndex {
+            let c = s[i], next = s.index(after: i)
+            if c == "\n" { return String(s[..<i]) }
+            if "!?".contains(c) { return String(s[..<next]) }
+            if c == ".", next == s.endIndex || !(s[next].isLetter || s[next].isNumber) {
+                let word = s[..<i].reversed().prefix { $0.isLetter }.reversed()
+                if !(["mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs", "no"].contains(String(word).lowercased()) && next < s.endIndex) { return String(s[..<next]) }
+            }
+            i = next
+        }
+        return s
     }
 
     /// What the text uses the word as (noun, verb, adjective…), as the system's analysis reads it.
@@ -87,6 +144,18 @@ public enum Morphology {
             return false
         }
         return found
+    }
+
+    private static let nameLock = NSLock()
+    nonisolated(unsafe) private static let nameTagger = NLTagger(tagSchemes: [.nameType])
+    /// Whom or what the text names with the word, as the system reads it: a person's name is "Jack" of "The blow knocked Jack off
+    /// balance" — not "Sign" of "Click Sign in to continue" —, a place's "Paris" of "We bought in Paris". nil where it is no name.
+    static func nameClass(in text: String, range: Range<String.Index>, language: String) -> NLTag? {
+        nameLock.lock(); defer { nameLock.unlock() }
+        nameTagger.string = text
+        nameTagger.setLanguage(NLLanguage(language), range: text.startIndex..<text.endIndex)
+        let tag = nameTagger.tag(at: range.lowerBound, unit: .word, scheme: .nameType).0
+        return tag.flatMap { [.personalName, .placeName, .organizationName].contains($0) ? $0 : nil }
     }
 
     public struct Candidate: Equatable, Sendable {
@@ -211,6 +280,13 @@ public enum Morphology {
            FrenchForms.suisOfSuivre(FormTags.Around(text: context, range: cr, language: "fr")) {
             add("suivre", "fr", primary: true, verb: true)
             add("être", "fr")
+        } else if ["été", "est"].contains(forms[0].lowercased()), langs.contains("fr"), let context, let cr = contextRange,
+                  case let around = FormTags.Around(text: context, range: cr, language: "fr"),
+                  forms[0].lowercased() == "été" ? FrenchForms.isEastOrSummer(w, around: around) : elided == nil && FrenchForms.isEastSide(around) {
+            // The summer and the east are words of their own, no forms of être there: "Bon été !", "Printemps, été,
+            // automne", "la côte est des États-Unis".
+            addTail()
+            return out
         } else if let known { addTail(); add(known.form, known.language, primary: true) }
         // Letters English never uses: don't analyse "élevé" as English.
         if w.lowercased().unicodeScalars.contains(where: { "àâäçéèêëîïôöûùüÿœæñ".unicodeScalars.contains($0) }) && langs.count > 1 {
@@ -236,6 +312,18 @@ public enum Morphology {
             // "on the left", "turn left": the side, which the analysis takes for leave's past.
             let side = lang == "en" && w.lowercased() == "left" && EnglishForms.isSide(FormTags.Around(text: context, range: cr, language: "en"))
             if side { inContext = nil }
+            // What the one before it does, where the analysis reads another noun's plural: "The next bus leaves in ten
+            // minutes" is leave's, "The couple lives in London" live's — "The leaves fall", "Their lives were saved" leaf's,
+            // life's, and where it reads the verb "The oak leaves on the ground were wet" too.
+            if lang == "en", let does = EnglishForms.verbLikeAPlural[w.lowercased()] {
+                let reading = EnglishForms.thirdPerson(FormTags.Around(text: context, range: cr, language: "en"))
+                if reading.isVerb {
+                    for v in does { add(v, lang, primary: true, verb: true) }
+                    inContext = nil
+                } else if reading != .open, let noun = EnglishForms.pluralLikeAVerb[w.lowercased()] {
+                    inContext = noun
+                }
+            }
             // French, after its subject: the verb that has this form for it, whatever the analysis makes of the word
             // ("Nous sommes à Paris" is être, which the analysis reads as sommer; "Je vis à Lyon" vivre).
             if lang == "fr", elided == nil,
@@ -256,8 +344,9 @@ public enum Morphology {
                     // An irregular verb's form is that verb's, whatever the analysis makes of it ("broken" is not brake's).
                     for b in bases { add(b, lang, primary: true, verb: verb) }
                     inContext = nil
-                } else if verb, said == nil || said == w.lowercased(), EnglishForms.pastFirst.contains(w.lowercased()),
+                } else if said == nil || said == w.lowercased(), EnglishForms.pastFirst.contains(w.lowercased()),
                           case let around = FormTags.Around(text: context, range: cr, language: "en"),
+                          verb || (EnglishForms.pastOnly.contains(w.lowercased()) && EnglishForms.objectFollows(around)),
                           !EnglishForms.baseFormBefore(around), EnglishForms.followsSubject(around) {
                     // A verb of its own and another's past, after its subject or an auxiliary: the past, far more
                     // often ("I found my keys", "the sun rose", "had found") — not where only a base form can stand
@@ -287,6 +376,9 @@ public enum Morphology {
                 if let verb = FormTags.learnersPast(of: lf) { add(verb, "en") }
                 // (A verb made with an irregular one: its form is not the analysis's to know — "handwrote", "unwound".)
                 EnglishForms.madeBases(of: lf).forEach { add($0, "en") }
+                // (Nor is every irregular verb's: it reads "bit" as itself, a verb in "The mosquito bit my hand" too — no
+                // dictionary without the noun led to bite.)
+                EnglishForms.verbBases(of: lf).forEach { add($0, "en") }
                 englishRules(lf).forEach { add($0, "en") }
             }
             if langs.contains("fr") { frenchRules(lf).forEach { add($0, "fr") } }

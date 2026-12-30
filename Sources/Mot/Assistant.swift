@@ -8,6 +8,8 @@ import os
 protocol AIPage: AnyObject {
     /// Raised with each new page shown: an answer on its way to the page before is not this one's.
     var aiEpoch: Int { get }
+    /// The page shows a card: an answer, one on its way, or why none came.
+    var showsAI: Bool { get }
     func showAI(_ card: AICard?)
 }
 extension ArticleView: AIPage {}
@@ -53,6 +55,9 @@ final class Assistant {
         let key: Key
         var listeners: [ObjectIdentifier: Listener] = [:]
         var news: News?
+        /// Asked anew about an answer that is kept: that answer. Should nothing come of the question, it is still
+        /// the one shown, and the one kept.
+        var kept: AI.Answer?
         var work: Task<Void, Never>?
         /// Over: what still comes of its stream (an update handed to the main thread before the end) is not shown.
         var landed = false
@@ -84,6 +89,9 @@ final class Assistant {
     private var flights: [Flight.Key: Flight] = [:]
     /// The question each page waits for.
     private var waiting: [ObjectIdentifier: Flight.Key] = [:]
+    /// The question each page was last given what came of — an answer kept, one come whole, one cut short, an error —,
+    /// and the page it was given on.
+    private var given: [ObjectIdentifier: (key: Flight.Key, epoch: Int)] = [:]
     /// Tests: every request made (task name, text, sentence) — "shared": answered by a request already on its way.
     var onRequest: (([String: Any]) -> Void)?
 
@@ -138,6 +146,15 @@ final class Assistant {
         flights[key] = nil
     }
 
+    /// The question the card of the page `page` shows is about: the one whose answer is on its way to it, or the one it
+    /// was last given what came of. What ⌘↩ asks once more on a page that has nothing else to ask about.
+    func question(in page: any AIPage) -> AI.Task? {
+        let id = ObjectIdentifier(page)
+        if let key = waiting[id], let listener = flights[key]?.listeners[id] { return listener.epoch == page.aiEpoch ? key.task : nil }
+        guard page.showsAI, let last = given[id], last.epoch == page.aiEpoch else { return nil }
+        return last.key.task
+    }
+
     /// The answer to this is on its way to the page `page` shows.
     func isAsking(_ task: AI.Task, in page: any AIPage) -> Bool {
         let id = ObjectIdentifier(page)
@@ -147,7 +164,13 @@ final class Assistant {
     }
 
     /// Shows the card in `page` and fills it: from the cache when this was asked before, else from the API.
-    func ask(_ task: AI.Task, in page: any AIPage, top: Bool = false) {
+    /// - Parameter named: asked for by name — ⌘↩, the AI button —, not by itself. Asked so about the answer the page
+    ///   shows already (the key pressed again on it), the question is sent anew, once, and what comes whole takes the
+    ///   place of the answer kept. (The review of e2174df, H14: an answer beside the question — a card about
+    ///   "motorcycle" where "basket" was asked — was whole, so it was kept, and every ⌘↩ gave it again: nothing
+    ///   asked the service a second time. What an answer is about is not judged here: a word's dictionary form, a
+    ///   misspelt word put right, a translation are other words than the one asked, rightly.)
+    func ask(_ task: AI.Task, in page: any AIPage, top: Bool = false, named: Bool = false) {
         // The same question, on its way to this very page (asked by itself a moment ago, and now by hand; a second
         // press): it goes on. Sent again, the service would have been asked — and paid — twice for one answer.
         if isAsking(task, in: page) { return }
@@ -159,14 +182,21 @@ final class Assistant {
         if waiting[id] != key { cancel(in: page) }
         var card = placeholder(for: task, top: top)
         // (An answer kept from before that does not answer it — no meaning — is not given again: it is asked anew.)
-        if let cached = cache.answer(model: model, task: task), AI.answers(task, with: cached) {
+        let kept = cache.answer(model: model, task: task).flatMap { AI.answers(task, with: $0) ? $0 : nil }
+        let anew = named && page.showsAI && given[id].map { $0.key == key && $0.epoch == page.aiEpoch } == true
+        // (The card with a whole answer in it, asked anew, stays as tall as it is. Asked again after an error, or an
+        // answer cut short, it has the room of an answer, as the first time.)
+        card.again = anew && kept != nil
+        if let cached = kept, !anew {
             cancel(in: page)
             card.term = cached.term; card.ipa = cached.ipa; card.meaning = cached.meaning; card.sentence = cached.sentence; card.note = cached.note
             card.busy = false
             page.showAI(card)
+            given[id] = (key, page.aiEpoch)
             onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": true])
             return
         }
+        given[id] = nil
         let listener = Flight.Listener(page: page, epoch: page.aiEpoch, card: card)
         // Asked already — from the other window —, and not answered yet: this page waits for that answer, and shows
         // what has come of it.
@@ -178,8 +208,10 @@ final class Assistant {
             return
         }
         page.showAI(card)
-        onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": false, "model": model.id])
+        onRequest?(["task": task.name, "text": task.text, "sentence": task.sentence ?? "", "cached": false, "model": model.id]
+                   .merging(kept == nil ? [:] : ["again": true]) { a, _ in a })
         let flight = Flight(key: key)
+        flight.kept = kept
         flight.listeners[id] = listener
         flights[key] = flight
         waiting[id] = key
@@ -193,11 +225,18 @@ final class Assistant {
             /// The last of it: told to the pages that wait (nothing, for a question no page waits for any more), and
             /// the question is no longer on its way — asked again, it is asked anew.
             @MainActor func land(_ last: Flight.News?) {
+                var last = last
+                // (Asked anew, and nothing to show came of it — no connection, refused, cut short before its first
+                // words —: the answer that was there is there again, the error under it.)
+                if let kept = flight.kept, let n = last, n.answer.meaning.isEmpty, n.answer.sentence.isEmpty, n.answer.note.isEmpty { last?.answer = kept }
                 if let last { flight.tell(last) }
                 flight.landed = true
                 guard let self, self.flights[key] === flight else { return }
                 self.flights[key] = nil
-                for id in flight.listeners.keys where self.waiting[id] == key { self.waiting[id] = nil }
+                for (id, listener) in flight.listeners where self.waiting[id] == key {
+                    self.waiting[id] = nil
+                    self.given[id] = (key, listener.epoch)
+                }
             }
             do {
                 // Reading the key may put up the system's Keychain prompt: never on the main thread.

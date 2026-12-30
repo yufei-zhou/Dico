@@ -614,7 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let panel = self.panel else { return }
             self.asking = nil
             guard panel.isVisible else { return }
-            self.assistant.ask(task, in: panel.article, top: found)
+            self.assistant.ask(task, in: panel.article, top: found, named: named)
         }
         askWork = work
         asking = text

@@ -55,7 +55,7 @@ extension LookupResult {
 
 public struct LookupResult: @unchecked Sendable {
     /// What the user pointed at or typed.
-    public let query: String
+    public internal(set) var query: String
     /// The form that matched (lemma or phrase), e.g. "manger" for "mangeons".
     public let headword: String
     public let sections: [LookupSection]
@@ -94,12 +94,27 @@ public struct LookupResult: @unchecked Sendable {
     public var guesses: [String] = []
     /// The guess whose entries are shown under the word as written.
     public var picked: String?
+    /// The Chinese that this entry was found by, where the AI is asked about that from its page, not about the word: it
+    /// was selected in another app — which of the words that give it comes first is a guess: "不客气" opens unkind —, or
+    /// typed and asked about.
+    public var byChinese: String?
 
     public var isInflection: Bool { Fold.key(query) != Fold.key(headword) }
     public var isPhrase: Bool { headword.contains(" ") && !query.contains(" ") }
 
     public init(query: String, headword: String, sections: [LookupSection], language: String?) {
         self.query = query; self.headword = headword; self.sections = sections; self.language = language
+    }
+
+    /// The same result with the sections of some of its dictionaries only, under the word as they write it.
+    func keeping(as written: String, _ keep: (LookupSection) -> Bool) -> LookupResult {
+        var r = LookupResult(query: query, headword: written, sections: sections.filter(keep), language: language)
+        r.languageIsKnown = languageIsKnown
+        r.formTags = formTags; r.alternatives = alternatives; r.expressions = expressions; r.otherForms = otherForms
+        r.standardForms = standardForms; r.standardTags = standardTags
+        r.otherFormNotes = otherFormNotes
+        r.focus = focus; r.asWritten = asWritten; r.guesses = guesses; r.picked = picked; r.byChinese = byChinese; r.pageName = pageName
+        return r
     }
 
     /// Links to a dictionary's own pages ("conj_5952", a conjugation table) rather than to words.
@@ -120,6 +135,7 @@ public struct LookupResult: @unchecked Sendable {
     public func titled(as other: LookupResult) -> LookupResult {
         var r = LookupResult(query: other.query, headword: other.headword, sections: sections, language: other.language ?? language)
         r.pageName = pageName ?? headword
+        r.byChinese = other.byChinese
         return r
     }
 
@@ -177,7 +193,7 @@ public final class LookupEngine: @unchecked Sendable {
 
     public init(library: Library) {
         self.library = library
-        forgetting = NotificationCenter.default.addObserver(forName: Library.chineseIndexesChanged, object: library, queue: nil) { [owned] _ in owned.clear() }
+        forgetting = NotificationCenter.default.addObserver(forName: Library.chineseIndexesChanged, object: library, queue: nil) { [owned, rarities] _ in owned.clear(); rarities.clear() }
     }
     deinit { forgetting.map(NotificationCenter.default.removeObserver) }
     /// (`ownDefinition`'s, forgotten when the dictionaries' Chinese is indexed anew.)
@@ -272,6 +288,70 @@ public final class LookupEngine: @unchecked Sendable {
         return langs
     }
 
+
+    /// A word written with two letters where French may have a ligature — "soeur": "sœur", "OEUF": "ŒUF", "caecum":
+    /// "cæcum" —, written with it. Nil for a word with no such letters.
+    static func ligatured(_ word: String) -> String? {
+        var w = word
+        for (letters, ligature) in [("oe", "œ"), ("Oe", "Œ"), ("OE", "Œ"), ("ae", "æ"), ("Ae", "Æ"), ("AE", "Æ")] {
+            w = w.replacingOccurrences(of: letters, with: ligature)
+        }
+        return w == word ? nil : w
+    }
+
+    /// A French text's word in capitals, among words that are not, that is another language's: "La recherche en AI avance
+    /// vite", "l'AI", "les AI génératives" are AI, which the English dictionaries have written so — they opened avoir, whose
+    /// "ai" it is for the French ones. Where a noun stands (`standsAsNoun`), and French has the word only as a verb's form:
+    /// not "J'AI faim", "Je l'AI vu", "Paul VA partir", nor a word of its own ("le SAS", "MA voiture") — nor capitals of its
+    /// own ("Le PLU de la commune", "les USA": `frenchHas`). Those after an article elided before them are looked up without
+    /// it, as French still: "l'IRA" is no form of aller.
+    private func borrowed(_ w: String, in dicts: [MotDictionary], context: String, range: NSRange) -> (word: String, range: NSRange, language: String)? {
+        let word = WordAt.splitElision(w) ?? w, plain = word.lowercased(), ns = context as NSString
+        guard word.count >= 2, word == word.uppercased(), word.allSatisfy(\.isLetter), NSMaxRange(range) <= ns.length,
+              // (Of a dictionary's languages, the one texts are read in: the Mac's English–Chinese names Chinese first, and
+              // "AI" was answered as a Chinese word, by that dictionary alone.)
+              let other = dicts.lazy.filter({ d in !d.languages.isEmpty && !d.languages.contains("fr")
+                  && d.entries(for: word, accents: .exact).contains { Fold.punctuation($0.key) == word } })
+                  .compactMap({ $0.languages.first(where: Morphology.supported.contains) }).first else { return nil }
+        let own = NSRange(location: NSMaxRange(range) - word.utf16.count, length: word.utf16.count)
+        guard ns.substring(with: own) == word else { return nil }
+        let sentence = Sentence.range(in: context, offset: own.location)
+        guard ns.substring(with: sentence).filter(\.isLetter).contains(where: \.isLowercase) else { return nil }
+        let around = FormTags.Around(text: context, range: own, language: "fr"), before = around.before(3, clause: true)
+        guard Self.standsAsNoun(around) else { return nil }
+        // A verb's form, and nothing of its own.
+        let analysed = Morphology.candidates(for: plain, languages: ["fr"], contextLanguage: "fr").map(\.form)
+        let bases = analysed + dicts.filter { $0.languages.contains("fr") }.flatMap { $0.lemmas(for: plain).map(\.lemma) }
+        let tags = bases.flatMap { FrenchVerbs.tags(of: plain, infinitive: $0) }
+        guard !tags.isEmpty, !dicts.contains(where: { d in d.languages.contains("fr") && d.articles(for: plain, accents: .exact).contains { a in
+            Fold.key(a.headword) == Fold.key(plain) && !a.reference.formOnly } }) else { return nil }
+        // (A pronoun after a noun: "Paul la MET ici" — of a form a noun can be the subject of.)
+        if tags.contains(where: { $0.contains("third-person") }), before.count > 1, FrenchForms.clitics.contains(before[0]), !Self.prepositions.contains(before[1]) { return nil }
+        if frenchHas(capitals: word, in: dicts) { return word == w ? nil : (word, own, "fr") }
+        return (word, own, other)
+    }
+    private static let prepositions = Phrases.frenchLinks.subtracting(["où", "qui", "que", "dont"]).union(["d'", "à", "contre"])
+    /// Where a noun stands in French: after a determiner or a preposition — not after "qui" and what is its object there
+    /// ("C'est moi qui les AI aidés") —, or alone in brackets, after what its letters stand for ("L'intelligence artificielle
+    /// (AI) progresse").
+    private static func standsAsNoun(_ around: FormTags.Around) -> Bool {
+        let text = around.text as NSString, end = NSMaxRange(around.range)
+        if around.range.location > 0, text.substring(with: NSRange(location: around.range.location - 1, length: 1)) == "(",
+           end < text.length, text.substring(with: NSRange(location: end, length: 1)) == ")" { return true }
+        let before = around.before(2, clause: true)
+        guard let first = before.first, prepositions.contains(first) || FrenchForms.determiners.contains(first) else { return false }
+        return !(before.last == "qui" && FrenchForms.clitics.contains(first)) && !FrenchForms.followsSubject(around)
+    }
+
+    /// Whether a French dictionary has a word written in these very capitals, on the page their letters open: "PLU nm"
+    /// (plan local d'urbanisme) at the head of plu's, "USA nmpl" of the page of user's form.
+    private func frenchHas(capitals word: String, in dicts: [MotDictionary]) -> Bool {
+        dicts.contains { d in
+            d.languages.contains("fr") && d.articles(for: word.lowercased(), accents: .exact).contains { a in
+                MotDictionary.Article.subentryHeads(in: a.html).contains { names in names.contains { $0.contains(word) } }
+            }
+        }
+    }
 
     /// Per-dictionary resolution: each dictionary shows the first form it has among
     /// [the word itself, base forms…]. Base forms derived in a language are only tried in
@@ -386,13 +466,37 @@ public final class LookupEngine: @unchecked Sendable {
             if let first = presumable.first { langs = [first] + langs.filter { $0 != first } }
         }
 
+        // French written without its ligature, as much of it is ("Ma soeur", "des oeufs", "ils oeuvrent"): the word as
+        // French writes it, in its sentence written so too — its pages, its forms and what it is a form of are œuvrer's
+        // then —, where a dictionary has it so ("moelle", "coexister" have none). Typed, where no language that comes before
+        // French has the word: "manoeuvre" may be English.
+        if let joined = Self.ligatured(w), (key ?? contextLanguage ?? presumable.first { l in
+            l == "fr" || dicts.contains { $0.languages.contains(l) && $0.lists(w) } }) == "fr" {
+            var there = (context: context, range: contextRange)
+            if let c = context, let r = contextRange, NSMaxRange(r) <= (c as NSString).length,
+               let piece = Self.ligatured((c as NSString).substring(with: r)) {
+                there = ((c as NSString).replacingCharacters(in: r, with: piece), NSRange(location: r.location, length: piece.utf16.count))
+            }
+            if var found = lookup(joined, in: dicts, context: there.context, contextRange: there.range, contextLanguage: contextLanguage, hint: hint, language: forced),
+               Fold.unligatured(found.headword.lowercased()) != found.headword.lowercased() {
+                found.query = w
+                return found
+            }
+        }
+
+        // A word of another language's in capitals, which French has only as a verb's form ("La recherche en AI") — with the
+        // key of French pressed, too: its dictionaries do not have the word.
+        if key ?? contextLanguage ?? presumable.first == "fr", let c = context, let r = contextRange, let b = borrowed(w, in: dicts, context: c, range: r) {
+            return lookup(b.word, in: dicts, context: c, contextRange: b.range, contextLanguage: b.language, hint: hint)
+        }
+
         // Written in capitals among words that are not, as a dictionary writes an entry: an abbreviation — "LED lights
         // are cheap", "Les USA sont un grand pays" — and no form of the verb the analysis knows without the capitals
         // (led: lead; usa: user), unless its subject or an auxiliary makes it one ("I DID tell you", "J'ai EU tort").
         var abbreviation = false
-        if capitals, lettersBeside.contains(where: \.isLowercase), let c = context, let r = contextRange, dicts.contains(where: writtenSo) {
-            let l = contextLanguage ?? presumable.first
-            let around = FormTags.Around(text: c, range: r, language: l ?? "en")
+        if capitals, lettersBeside.contains(where: \.isLowercase), let c = context, let r = contextRange, case let l = contextLanguage ?? presumable.first,
+           case let around = FormTags.Around(text: c, range: r, language: l ?? "en"),
+           dicts.contains(where: writtenSo) || (l == "fr" && Self.standsAsNoun(around) && frenchHas(capitals: w, in: dicts)) {
             abbreviation = !(l == "fr" ? FrenchForms.followsSubject(around) : EnglishForms.followsSubject(around) || EnglishForms.baseFormBefore(around))
         }
         var candidates = [Morphology.Candidate(form: w, language: nil)]
@@ -642,6 +746,10 @@ public final class LookupEngine: @unchecked Sendable {
         if LookupResult.isInternalKey(form),
            let named = voters.lazy.flatMap(\.articles).map({ Fold.punctuation($0.headword) })
             .first(where: { !LookupResult.isInternalKey($0) }) { headword = named }
+        // (Capitals French has on a page of forms go by their own name: PLU, not "plu", said of it as plaire's.)
+        if abbreviation, headword != w, headword.lowercased() == w.lowercased(), let c = context, let r = contextRange,
+           voters.allSatisfy({ s in s.articles.allSatisfy { note($0, in: s.dictionary).formOnly } }), frenchHas(capitals: w, in: dicts),
+           Self.standsAsNoun(FormTags.Around(text: c, range: r, language: "fr")) { headword = w }
         let language = contextLanguage ?? presumed
             ?? candidates[best].language
             ?? Morphology.language(of: headword, allowed: languages(of: found.map { $0.section.dictionary }))
@@ -665,11 +773,17 @@ public final class LookupEngine: @unchecked Sendable {
                 let tags = d.lemmas(for: w).filter { Fold.key($0.lemma) == fh && !$0.tags.isEmpty }.map(\.tags)
                 if !tags.isEmpty { result.formTags = tags; break }
             }
-            // (Where no dictionary's data says: the rules, and the sentence.)
+            // (Where no dictionary's data says: the rules, and the sentence. A word a dictionary gives as a form of this
+            // one is a form in use, whatever the rules of spelling make of it: "kidnaped", "focussed", beside kidnapped,
+            // focused — not one it gives as another's: "planed" is plane's.)
             if result.formTags.isEmpty {
-                result.formTags = FormTags.tags(of: w, base: headword, language: language, context: context, range: contextRange)
+                let listed = dicts.contains { $0.lemmas(for: w).contains { Fold.key($0.lemma) == fh } }
+                let entries = result.sections.flatMap(\.articles).filter { Fold.key($0.headword) == fh }
+                result.formTags = FormTags.tags(of: w, base: headword, language: language, context: context, range: contextRange,
+                                                listed: listed, said: { Self.nounOrVerb(entries) })
             }
             // A learner's past of an irregular verb ("catched"): what it stands for (caught), not what it is (nothing).
+            // A regular form misspelt ("studyed") likewise: studied.
             if result.formTags.isEmpty,
                let s = FormTags.standard(of: w, base: headword, language: language, context: context, range: contextRange) {
                 result.standardForms = s.forms
@@ -681,6 +795,23 @@ public final class LookupEngine: @unchecked Sendable {
         result.otherForms = others.map(\.form)
         result.otherFormNotes = Dictionary(others.map { ($0.form, $0.note) }, uniquingKeysWith: { a, _ in a })
         return result
+    }
+
+    /// What a word's own entries have it as: a noun, a verb — by the parts of speech they say its definitions under, not
+    /// those of the words made from it that an entry names at its end ("soliloquize, verb" in soliloquy's). Nil where
+    /// they say neither.
+    static func nounOrVerb(_ entries: [MotDictionary.Article]) -> (noun: Bool, verb: Bool)? {
+        var noun = false, verb = false
+        for a in entries {
+            for case let label? in Gist.labelledDefinitionTexts(for: a, max: 200).map(\.label) {
+                // ("n.pl.", "phr.v.", "v.t." — and not "adv.")
+                let said = label.split(whereSeparator: { !$0.isLetter })
+                if said.contains("n") { noun = true }
+                if said.contains(where: { ["v", "vt", "vi"].contains($0) }) { verb = true }
+            }
+            if noun, verb { break }
+        }
+        return noun || verb ? (noun, verb) : nil
     }
 
     static func words(of a: MotDictionary.Article) -> [Substring] {
@@ -756,8 +887,11 @@ public final class LookupEngine: @unchecked Sendable {
                 // fall" is leaf's plural, and leave's third person. A French verb's person and mood it still tells:
                 // "Couche-toi" is coucher's imperative.)
                 let sentence = language == "fr" ? (context, range) : (nil, nil)
+                func said() -> (noun: Bool, verb: Bool)? {
+                    Self.nounOrVerb(own.flatMap { d in d.contains(form) ? d.articles(for: form, accents: .loose) : [] }.filter { Fold.key($0.headword) == k })
+                }
                 var tags = contraction ? [] : FormTags.tags(of: written, base: form, language: language,
-                                                            context: frame?.text ?? sentence.0, range: frame?.range ?? sentence.1)
+                                                            context: frame?.text ?? sentence.0, range: frame?.range ?? sentence.1, said: said)
                 // (A frame tells a plural from a third person, not a past tense from a participle: "tired" is tire's both.)
                 if frame != nil, case let alone = FormTags.tags(of: written, base: form, language: language),
                    alone == ["past historic participle"] { tags = alone }
@@ -1082,7 +1216,8 @@ public final class LookupEngine: @unchecked Sendable {
                                               "than copper", "than gold", "than silver", "than lead", "than tin", "than titanium",
                                               "than magnesium", "than zinc",
                                               // ("Le symbole chimique de l'aluminium est Al", read "A1": G09.)
-                                              "symbole chimique", "élément chimique", "numéro atomique", "tableau périodique"]
+                                              "symbole chimique", "élément chimique", "numéro atomique", "tableau périodique",
+                                              "noble gas", "noble gases", "gaz noble", "gaz nobles", "gaz rare", "gaz rares"]
     /// What is measured of a thing, which a metal has: "the mass of Al", "the hardness of Al" (E10) — not what AI has
     /// ("the power of AI", "the rise of AI"), nor what both have ("the weight of", "the temperature of").
     static let measuredOf: Set<String> = ["mass", "hardness", "purity", "resistivity", "density", "conductivity", "oxide", "oxides",
@@ -1146,7 +1281,9 @@ public final class LookupEngine: @unchecked Sendable {
     /// A piece of the metal named by its own word after the symbol — "an Al wire", "Al powder" (the review of 3785dec, C08):
     /// no such thing is made of AI. (Not "an Al layer", "an Al block", which a program has.)
     static let metalPieces: Set<String> = ["wire", "wires", "rod", "rods", "ingot", "ingots", "powder", "sheeting", "tubing",
-                                           "pellet", "pellets", "filings", "shavings", "scrap"]
+                                           "pellet", "pellets", "filings", "shavings", "scrap",
+                                           // ("The Al atoms form a cluster": read so from every picture of it, and AI has none.)
+                                           "atom", "atoms", "nucleus", "nuclei"]
     /// The shapes a metal is sold and cut in: one beside the word and another in the sentence are two signs — "The Al
     /// sheet was cut into strips" (the review of 002d542, G09). Not a layer, a block, a piece, which a program has too.
     static let shapes: Set<String> = ["sheet", "sheets", "strip", "strips", "wire", "wires", "rod", "rods", "bar", "bars", "plate",
@@ -1203,6 +1340,270 @@ public final class LookupEngine: @unchecked Sendable {
             while i < c.count, ("0"..."9").contains(c[i]) { i += 1 }
         }
         return out.isEmpty ? nil : out
+    }
+
+    /// The elements by their symbols, each with the names the dictionaries may have it under: English as it is written
+    /// in Britain, then in America; French. What a symbol in a sentence is looked up as (`element`).
+    static let elementNames: [String: (en: [String], fr: [String])] = {
+        let table = """
+        H hydrogen hydrogène|He helium hélium|Li lithium lithium|Be beryllium béryllium|B boron bore|C carbon carbone
+        N nitrogen azote|O oxygen oxygène|F fluorine fluor|Ne neon néon|Na sodium sodium|Mg magnesium magnésium
+        Al aluminium/aluminum aluminium|Si silicon silicium|P phosphorus phosphore|S sulphur/sulfur soufre|Cl chlorine chlore
+        Ar argon argon|K potassium potassium|Ca calcium calcium|Sc scandium scandium|Ti titanium titane|V vanadium vanadium
+        Cr chromium chrome|Mn manganese manganèse|Fe iron fer|Co cobalt cobalt|Ni nickel nickel|Cu copper cuivre|Zn zinc zinc
+        Ga gallium gallium|Ge germanium germanium|As arsenic arsenic|Se selenium sélénium|Br bromine brome|Kr krypton krypton
+        Rb rubidium rubidium|Sr strontium strontium|Y yttrium yttrium|Zr zirconium zirconium|Nb niobium niobium
+        Mo molybdenum molybdène|Tc technetium technétium|Ru ruthenium ruthénium|Rh rhodium rhodium|Pd palladium palladium
+        Ag silver argent|Cd cadmium cadmium|In indium indium|Sn tin étain|Sb antimony antimoine|Te tellurium tellure
+        I iodine iode|Xe xenon xénon|Cs caesium/cesium césium|Ba barium baryum|La lanthanum lanthane|Ce cerium cérium
+        Pr praseodymium praséodyme|Nd neodymium néodyme|Pm promethium prométhium|Sm samarium samarium|Eu europium europium
+        Gd gadolinium gadolinium|Tb terbium terbium|Dy dysprosium dysprosium|Ho holmium holmium|Er erbium erbium
+        Tm thulium thulium|Yb ytterbium ytterbium|Lu lutetium lutécium|Hf hafnium hafnium|Ta tantalum tantale
+        W tungsten tungstène|Re rhenium rhénium|Os osmium osmium|Ir iridium iridium|Pt platinum platine|Au gold or
+        Hg mercury mercure|Tl thallium thallium|Pb lead plomb|Bi bismuth bismuth|Po polonium polonium|At astatine astate
+        Rn radon radon|Fr francium francium|Ra radium radium|Ac actinium actinium|Th thorium thorium
+        Pa protactinium protactinium|U uranium uranium|Np neptunium neptunium|Pu plutonium plutonium|Am americium américium
+        Cm curium curium|Bk berkelium berkélium|Cf californium californium|Es einsteinium einsteinium|Fm fermium fermium
+        Md mendelevium mendélévium|No nobelium nobélium|Lr lawrencium lawrencium|Rf rutherfordium rutherfordium
+        Db dubnium dubnium|Sg seaborgium seaborgium|Bh bohrium bohrium|Hs hassium hassium|Mt meitnerium meitnérium
+        Ds darmstadtium darmstadtium|Rg roentgenium roentgenium|Cn copernicium copernicium|Nh nihonium nihonium
+        Fl flerovium flérovium|Mc moscovium moscovium|Lv livermorium livermorium|Ts tennessine tennesse|Og oganesson oganesson
+        """
+        var names: [String: (en: [String], fr: [String])] = [:]
+        for entry in table.split(whereSeparator: { $0 == "|" || $0 == "\n" }) {
+            let fields = entry.split(separator: " ").map(String.init)
+            guard fields.count == 3 else { continue }
+            names[fields[0]] = (fields[1].components(separatedBy: "/"), fields[2].components(separatedBy: "/"))
+        }
+        return names
+    }()
+    /// Words said of what is dissolved: with one in its sentence, capitals that read as a formula are one ("The HCI
+    /// solution was diluted": HCl). Not what tells "Al" from "AI" — "an AI-based solution".
+    static let solutions: Set<String> = ["solution", "solutions", "diluted", "dilute", "dilution", "aqueous", "dissolved", "dissolve",
+                                         "dissolves", "dissolving", "concentrated", "acid", "acids", "acidic", "titrated", "titration",
+                                         "neutralized", "neutralised", "precipitate", "precipitated", "molar"]
+    /// Joined to a symbol by a hyphen, what says how much of the element a thing has, or what was done with it: "Mg-rich",
+    /// "Na-doped", "Cl-free".
+    static let saidOfAnElement: Set<String> = ["rich", "poor", "doped", "based", "containing", "bearing", "free", "deficient", "coated",
+                                               "plated", "enriched", "depleted", "terminated", "substituted", "exchanged"]
+    /// Symbols that are words which stand before a noun where a sentence begins with them: "In atoms, electrons…", "No
+    /// ions were found".
+    static let wordsBeforeNouns: Set<String> = ["In", "As", "At", "No"]
+    /// A measure written with a capital, or read so: "Add 5 Cl of water", "Ajoutez 5 Cl d'eau" — a number before it, "of" or
+    /// "de" after it. "Mo", French for megabytes, whatever comes after it: "64 Mo avec batterie au lithium".
+    static func measured(_ tokens: [TextSpan], at k: Int, of text: String, language: String? = nil) -> Bool {
+        guard let last = (text as NSString).substring(to: tokens[k].range.location).trimmingCharacters(in: .whitespaces).last, last.isNumber else { return false }
+        if tokens[k].text == "Mo", language != "en" { return true }
+        guard tokens.indices.contains(k + 1) else { return false }
+        let next = Fold.punctuation(tokens[k + 1].text).lowercased()
+        return next == "of" || next == "de" || next.hasPrefix("d'")
+    }
+    /// What a particle of an element is called: "a Cl atom", "Na ions", "an atom of He" — "un atome de Cl", "les ions Na".
+    static let particles: Set<String> = ["atom", "atoms", "ion", "ions", "isotope", "isotopes", "nucleus", "nuclei", "cation", "cations",
+                                         "anion", "anions", "radical", "radicals", "atome", "atomes", "noyau", "noyaux"]
+    /// Before a name, what says it is a person's: "Dr Li", "Professor Mo".
+    static let titles: Set<String> = ["dr", "mr", "mrs", "ms", "miss", "prof", "professor", "sir", "dame", "lord", "lady", "mme", "mlle",
+                                      "monsieur", "madame", "docteur", "professeur"]
+    /// Symbols that are words, with a capital from their place alone: in French "Au contact de l'eau…", "Si le sodium…", "Ca
+    /// sent le chlore", "Ce noyau est instable" …
+    static let frenchWordsAmongSymbols: Set<String> = ["Ne", "Se", "Si", "Ni", "Au", "Ca", "La", "Ce", "As", "Es", "Ta", "Te", "Eu", "Lu", "Y"]
+    /// … and in English "He forgot the symbol for helium", "No radical change".
+    static let englishWordsAmongSymbols: Set<String> = ["He", "I", "In", "As", "At", "No", "Be", "Am"]
+    /// What stands before a symbol and before none of these words: "the In atoms", "un alliage de Ni", "le Si".
+    static let beforeSymbols: Set<String> = ["the", "a", "an", "of", "with", "by", "each", "every", "per", "single", "one", "two", "three",
+                                             "le", "du", "de", "un", "deux", "trois", "en", "entre", "avec", "chaque",
+                                             "au", "aux", "à", "sur", "sous", "dans", "par", "pour", "sans", "contre"]
+    /// Symbols that are people's names too, or what is written short after a name — Mo, Al, Li; Co., Ga., Sr. —: what a thing
+    /// of every day is made of says nothing of them ("Mo won a bronze medal").
+    static let namesAmongSymbols: Set<String> = ["Mo", "Al", "Li", "Bi", "Ra", "Co", "Ga", "Sr", "Ca"]
+    static let metalsOfThings: Set<String> = ["metal", "steel", "bronze", "brass", "copper", "zinc", "nickel", "titanium", "platinum", "magnesium",
+                                              "aluminium", "aluminum", "lithium", "foil", "coated"]
+    /// … and what is said after the metal's name of the substance, no thing of it: "copper levels", "zinc absorption".
+    static let saidOfASubstance: Set<String> = ["level", "levels", "concentration", "concentrations", "content", "contents", "absorption", "uptake",
+                                                "intake", "deficiency", "toxicity", "poisoning", "strength", "compound", "compounds", "salt", "salts"]
+    /// Before a woman's name, as `beforeAName` before a man's: "Aunt Mo".
+    static let beforeHerName: Set<String> = ["aunt", "auntie", "aunty", "sister", "mother", "mum", "mom", "wife", "daughter", "girlfriend", "niece",
+                                             "grandma", "grandmother", "tante", "sœur", "copine", "amie"]
+    /// Before a symbol, who someone says they or another are: "I'm Bi", "She's Bi".
+    static let sayingWho: Set<String> = ["i'm", "am", "you're", "we're", "they're", "he's", "she's"]
+    /// A word without the article elided before it ("l'aluminium": aluminium).
+    static func unelided(_ word: String) -> String {
+        guard let apostrophe = word.firstIndex(where: { $0 == "'" || $0 == "’" }), word.distance(from: word.startIndex, to: apostrophe) <= 2 else { return word }
+        return String(word[word.index(after: apostrophe)...])
+    }
+
+    /// Whether a word written as an element's symbol is used as one in its sentence (the review of e2174df, H06: "The
+    /// symbol for chlorine is Cl", "The Cl atom has seventeen protons" opened centilitre, the "cl" of the dictionaries;
+    /// "The sample contains Zn and Na", n/a; "The Mg atom", milligram). By what is said of it: a particle of it ("a Cl
+    /// atom", "an atom of He", "un atome de Cl"); its own name ("the symbol for chlorine is Cl", "Helium (He)"); and, for
+    /// a symbol that is no word of its own (`symbols`), another symbol, a formula or a word of chemistry in its sentence
+    /// ("Na and Cl", "Cl is a halogen"). Not a measure ("5 Cl of water"), nor a name or a part of one ("Dr Li", "Li et
+    /// al.", "Li Wei", "Dow Chemical Co", "Atlanta, Ga."). A symbol that is a word too — "He", "As", "In", and in French
+    /// "Au", "Si", "Ne" — has its capital from its place as often, at the head of its sentence or of what a colon, a quote
+    /// or a dash opens in it: there it is the symbol only where it is spoken of as one ("He is the symbol for helium").
+    static func usedAsSymbol(_ tokens: [TextSpan], at k: Int, of text: String, language: String?) -> Bool {
+        let symbol = tokens[k].text
+        guard let names = elementNames[symbol] else { return false }
+        let ns = text as NSString
+        let sentence = Sentence.range(in: text, offset: tokens[k].range.location)
+        let inSentence = tokens.indices.filter { NSIntersectionRange(tokens[$0].range, sentence).length > 0 }
+        guard let head = inSentence.first, let tail = inSentence.last else { return false }
+        let raw = { (i: Int) in (head...tail).contains(i) ? tokens[i].text : "" }
+        let word = { (i: Int) in unelided(raw(i).lowercased()) }
+        /// What is written between a word and the next.
+        func gap(after i: Int) -> String {
+            guard (head..<tail).contains(i) else { return "" }
+            let from = NSMaxRange(tokens[i].range)
+            return ns.substring(with: NSRange(location: from, length: max(0, tokens[i + 1].range.location - from)))
+        }
+        func mark(after i: Int) -> String { gap(after: i).trimmingCharacters(in: .whitespacesAndNewlines) }
+        // Its names in the sentence's language: "or", French for gold, stands in every other English sentence.
+        let own = Set(language == "fr" ? names.fr : language == "en" ? names.en : names.en + names.fr.filter { $0 != "or" })
+        if measured(tokens, at: k, of: text, language: language) { return false }
+
+        /// The word begins its sentence, or what a colon, a quote, a bracket, a dash or a bullet opens in it: "Attention : Ne
+        /// mélangez pas…", "« Si vous… »", "Pile au lithium - Ne pas jeter", "2) Ne pas crier". (An unspaced dash joins.)
+        func opens(_ i: Int) -> Bool {
+            guard i > head else { return true }
+            let before = gap(after: i - 1)
+            if before.contains(where: { ":;«“„\"([—•\n".contains($0) }) { return true }
+            if before.count > 1, before.contains(where: { "-–*".contains($0) }) { return true }
+            return before.first == ")" && tokens[i - 1].text.allSatisfy(\.isNumber)
+        }
+        // Circa, where a sentence begins with it: "Ca. 1900, steel became cheap", "Ca. 50 zinc coins", "Ca 1900" — not "Ca
+        // 1200 mg".
+        if symbol == "Ca", opens(k), raw(k + 1).first?.isNumber == true,
+           mark(after: k) == "." || (mark(after: k).isEmpty && (1000...2100).contains(Int(raw(k + 1)) ?? 0)
+               && !["mg", "g", "µg", "μg", "ppm", "mmol", "ml", "l"].contains(word(k + 2))) { return false }
+        /// What ends with the word: its sentence, or a part of it that a comma, a quote or a bracket closes.
+        func closes(_ i: Int) -> Bool {
+            let end = NSMaxRange(tokens[i].range)
+            guard end < ns.length else { return true }
+            return ".,;:)]»”\"!?\n".contains(ns.substring(with: NSRange(location: end, length: min(2, ns.length - end))).trimmingCharacters(in: .whitespaces).first ?? " ")
+        }
+        let spaces: Set<String> = [" ", "\u{a0}"]
+        /// A word with a capital of its own that is no symbol, formula or name of the element: a name's ("Li Wei", "Dow
+        /// Chemical Co") — where the capital may be its place's, one that is no ordinary word ("Boeing Co", not "Pure Fe"),
+        /// or any where `anywhere` ("Wang and Li showed…").
+        func name(_ i: Int, anywhere: Bool = false) -> Bool {
+            let w = raw(i)
+            guard let first = w.first, first.isUppercase, w.contains(where: \.isLowercase) else { return false }
+            guard elementNames[w] == nil, symbols(ofFormula: w) == nil, !own.contains(w.lowercased()) else { return false }
+            return anywhere || !opens(i) || ProperNames.isName(w, at: tokens[i].range, in: text, language: language ?? "en")
+        }
+        /// A name, or what goes with one: "Dr Li", "Uncle Mo", "Li Wei", "Boeing Co", "Tiffany & Co", "Wang and Li", "Li et
+        /// al.", "John Smith, Sr.", "Kansas City, Mo.", "I'm Bi".
+        func ofAName(_ i: Int) -> Bool {
+            let before = word(i - 1), after = word(i + 1)
+            if titles.contains(before) || beforeHerName.contains(before) || (beforeAName.contains(before) && !(before == "son" && language != "en")) { return true }
+            if spaces.contains(gap(after: i - 1)), sayingWho.contains(Fold.punctuation(raw(i - 1)).lowercased()) { return true }
+            if spaces.contains(gap(after: i - 1)), name(i - 1) { return true }
+            if spaces.contains(gap(after: i)), name(i + 1), !particles.contains(after) { return true }
+            if after == "et", word(i + 2) == "al" { return true }
+            if mark(after: i - 1) == "&" ? name(i - 1, anywhere: true) : ["and", "et"].contains(before) && name(i - 2, anywhere: true) { return true }
+            if mark(after: i) == "&" ? name(i + 1, anywhere: true) : ["and", "et"].contains(after) && name(i + 2, anywhere: true) { return true }
+            // (Not one of a list: "On Mars, Fe, Mg and Ca are common".)
+            return mark(after: i - 1) == "," && name(i - 1, anywhere: true) && closes(i) && elementNames[raw(i + 1)] == nil
+        }
+        if ofAName(k) { return false }
+
+        /// A symbol that is a word of the sentence's language…
+        func isWord(_ symbol: String) -> Bool {
+            (language != "en" && frenchWordsAmongSymbols.contains(symbol)) || (language != "fr" && englishWordsAmongSymbols.contains(symbol))
+        }
+        func isPlain(_ symbol: String) -> Bool { (symbols.contains(symbol) || symbol == "Tl" || symbol == "Fl") && !isWord(symbol) }
+        /// … stands where that word would not, with its capital: after an article, a preposition or a number, before how much
+        /// of it there is ("Ca : 80 mg/l", "Ni 8 %"), or among other symbols ("Ca et Mg", "(Ni, Cu, Co)").
+        func standsAsSymbol(_ i: Int) -> Bool {
+            let lists: Set<String> = [",", "/", "+", "-", "–", "&"], links: Set<String> = ["et", "ou", "and", "or"]
+            // (K, or another that is a letter or a word too, is one next to a plain one in their list: "Éléments : Na, K, Ca".)
+            func isSymbol(_ j: Int) -> Bool {
+                func plain(_ i: Int) -> Bool { isPlain(raw(i)) || (symbols(ofFormula: raw(i))?.count ?? 0) > 1 }
+                return plain(j) || (elementNames[raw(j)] != nil && [j - 1, j + 1].contains { plain($0) && lists.contains(mark(after: min($0, j))) })
+            }
+            if lists.contains(mark(after: i)) ? isSymbol(i + 1) : links.contains(word(i + 1)) && isSymbol(i + 2) { return true }
+            if raw(i + 1).first?.isNumber == true,
+               [":", "="].contains(mark(after: i)) || ns.substring(from: NSMaxRange(tokens[i + 1].range)).drop(while: \.isWhitespace).first == "%" { return true }
+            guard !opens(i) else { return false }
+            if lists.contains(mark(after: i - 1)) ? isSymbol(i - 1) : links.contains(word(i - 1)) && isSymbol(i - 2) { return true }
+            return beforeSymbols.contains(word(i - 1)) || (raw(i - 1).first?.isNumber == true && spaces.contains(gap(after: i - 1)))
+        }
+        let wordy = isWord(symbol), there = !wordy || standsAsSymbol(k)
+        let itsOwn = (isPlain(symbol) || symbols.contains(symbol)) && there
+        // A particle of it: "the bond between In atoms", not "In atoms, electrons…". ("Radical" is what a change is, too:
+        // "Generation Y radicals", "Am I radical?".)
+        if particles.contains(word(k + 1)), spaces.contains(gap(after: k)) || gap(after: k) == "-",
+           !word(k + 1).hasPrefix("radical") || itsOwn || (!wordy && ["the", "a", "an"].contains(word(k - 1))),
+           there || (spaces.contains(gap(after: k - 1)) && raw(k + 1).first?.isLowercase == true)
+               || (language != "fr" && !wordsBeforeNouns.contains(symbol) && !frenchWordsAmongSymbols.contains(symbol)) { return true }
+        if particles.contains(word(k - 2)), ["of", "de", "du"].contains(word(k - 1)) { return true }
+        if language == "fr", particles.contains(word(k - 1)), spaces.contains(gap(after: k - 1)) { return true }
+        // Said to be the symbol: "its symbol is Ne", "(symbol: He; atomic number 2)", "with the symbol I and atomic number
+        // 53" — not "the symbol I chose". (A letter alone may be another thing's: "under the ticker symbol F".)
+        let calls: Set<String> = ["symbol", "symbols", "symbole", "symboles"]
+        let sayer = word(["is", "est"].contains(word(k - 1)) ? k - 2 : k - 1)
+        let called = calls.contains(sayer) && (closes(k) || ["and", "et"].contains(word(k + 1)))
+        if called, symbol.count > 1, !sayer.hasSuffix("s") { return true }
+        // Its own name: anywhere in the sentence of a symbol that is no word — else where the sentence says "symbol", or
+        // puts the two side by side: in brackets ("Helium (He)", not "In indium tin oxide"), as one for the other ("Helium:
+        // He", "He – helium"), or between commas.
+        if inSentence.contains(where: { $0 != k && own.contains(word($0)) }) {
+            let before = own.contains(word(k - 1)) ? gap(after: k - 1) : "", after = own.contains(word(k + 1)) ? gap(after: k) : ""
+            if itsOwn || before.contains("(") || after.contains("(") { return true }
+            let stands = { (gap: String) in gap.contains { ":=-–—→/".contains($0) } }
+            if stands(before) ? closes(k) : stands(after) && closes(k + 1) { return true }
+            // (Commas on both sides of a word: "Iodine, I, is a halogen" — not "Iodine, I think, is good for the thyroid".)
+            if before.contains(",") || after.contains(","), !wordy || (closes(k) && !opens(k)) { return true }
+            if inSentence.contains(where: { calls.contains(word($0)) }) {
+                if !wordy { return true }
+                // Spoken of as the symbol: "I is the symbol for iodine", "The symbol for helium: He or Hl?", "the letters “He”
+                // are the symbol…" — not "He forgot the symbol for helium", "He said: “I, for one, forgot the symbol for iodine”".
+                let isOne = ["is", "est", "c'est"].contains(Fold.punctuation(raw(k + 1)).lowercased()) && ["the", "a", "le", "un"].contains(word(k + 2))
+                    && (calls.contains(word(k + 3)) || (["chemical", "element", "atomic"].contains(word(k + 3)) && calls.contains(word(k + 4))))
+                let alone = k > head && closes(k) && !(opens(k) && mark(after: k) == ",")
+                if isOne || called || alone || before.contains(":") || (!opens(k) && symbol != "I") { return true }
+            }
+        }
+        guard itsOwn else { return false }
+        // What is measured of a thing: "the mass of Mg", "the density of Hg".
+        if word(k - 1) == "of", measuredOf.contains(word(k - 2)) { return true }
+        // Joined to another symbol: "the Na-K pump", "a Cu–Zn alloy".
+        let joins: Set<String> = ["-", "–", "‐", "‑"]
+        if (joins.contains(gap(after: k)) && elementNames[raw(k + 1)] != nil) || (joins.contains(gap(after: k - 1)) && elementNames[raw(k - 1)] != nil) { return true }
+        // … or to how much of it a thing has: "a Mg-rich alloy", "Na-doped glass".
+        if joins.contains(gap(after: k)), saidOfAnElement.contains(word(k + 1)) { return true }
+        // Another symbol, a formula, a word of chemistry.
+        if zip(inSentence, inSentence.dropFirst()).contains(where: { chemistryPairs.contains(tokens[$0].text.lowercased() + " " + tokens[$1].text.lowercased()) }) {
+            return true
+        }
+        /// A metal that says only what a thing is made of: "a bronze medal", "a steel plant" — not "zinc ions", "steel alloys".
+        func isOfAThing(_ i: Int) -> Bool {
+            guard metalsOfThings.contains(word(i)), i < tail, spaces.contains(gap(after: i)), let next = Range(tokens[i + 1].range, in: text) else { return false }
+            let w = word(i + 1)
+            guard !chemistry.contains(w), !chemistryAtLarge.contains(w), !particles.contains(w), !pieces.contains(w), !metalPieces.contains(w),
+                  !materials.contains(w), !laboratory.contains(w), !measuredOf.contains(w), !saidOfASubstance.contains(w),
+                  !w.contains("oxide"), !w.contains("catalyst") else { return false }
+            return Morphology.lexicalClass(in: text, range: next, language: language) == .noun
+        }
+        return inSentence.contains { i in
+            guard i != k else { return false }
+            let w = tokens[i].text
+            if symbols.contains(w) || w == "Tl" || w == "Fl" { return (!isWord(w) || standsAsSymbol(i)) && !ofAName(i) }
+            if w.contains(where: { $0.isLowercase || $0.isNumber }), (symbols(ofFormula: w)?.count ?? 0) > 1 { return true }
+            guard chemistry.contains(word(i)) || chemistryAtLarge.contains(word(i)) else { return false }
+            return !(namesAmongSymbols.contains(symbol) && isOfAThing(i))
+        }
+    }
+
+    /// A formula's capitals are its own: "HCl" is not "HCL" (high cost of living, which one dictionary has and showed
+    /// first). Where a dictionary writes the word as it is written, those that have it in other capitals only say nothing
+    /// of it. (A word all in capitals has no other capitals to be taken for: every dictionary that has its letters
+    /// `spells` it.)
+    static func inItsCapitals(_ result: LookupResult, written word: String) -> LookupResult {
+        guard (symbols(ofFormula: word)?.count ?? 0) > 1,
+              result.headword.caseInsensitiveCompare(word) == .orderedSame,
+              result.sections.contains(where: { $0.dictionary.spells(word) }), result.sections.contains(where: { !$0.dictionary.spells(word) }) else { return result }
+        return result.keeping(as: word) { $0.dictionary.spells(word) }
     }
 
     /// The other way round from `capitalsReading`: the small l of an element's symbol, read as a capital I or as a 1 —
@@ -1277,7 +1678,12 @@ public final class LookupEngine: @unchecked Sendable {
             formula = (read + "l", NSRange(location: span.range.location, length: span.range.length + 1))
         }
         if let formula {
-            let shaped = read.contains(where: \.isLowercase), spoken = chemical()
+            // (What is dissolved is a formula too: "The HCl solution was diluted", read "HCI", "HC1", opened nothing — the
+            // review of e2174df, H06. Capitals alone with nothing said of them stay what they are: "HCI research".)
+            let sentence = Sentence.range(in: text, offset: offset)
+            let dissolved = tokens.indices.contains { $0 != k && NSIntersectionRange(tokens[$0].range, sentence).length > 0
+                && Self.solutions.contains(tokens[$0].text.lowercased()) }
+            let shaped = read.contains(where: \.isLowercase), spoken = chemical() || dissolved
             if shaped || spoken, let found = reading(formula.word, over: formula.range), found.headword == formula.word {
                 if let asRead, asRead.headword == read, !spoken { return first(asRead, then: found) }
                 return first(found, then: asRead)
@@ -1358,7 +1764,13 @@ public final class LookupEngine: @unchecked Sendable {
             let about = around.contains(where: { Self.chemistry.contains($0.lowercased()) || Self.symbols.contains($0) })
                 || pairs.contains(where: Self.chemistryPairs.contains) || signs >= 2 || group
                 || (symbol != "Al" && around.contains { Self.chemistryAtLarge.contains($0.lowercased()) })
-            return !tool && ((about && !said) || made || man)
+            // What is done to a thing in a laboratory, said of the word itself: "Al was oxidized in air", "Al has been
+            // deposited by sputtering" (H06: one sign alone, and AI) — not "AI was rolled out".
+            let be: Set<String> = ["is", "was", "are", "were", "be", "been", "being"]
+            func done(_ i: Int) -> Bool { word(i).hasSuffix("ed") && Self.laboratory.contains(word(i)) && word(i + 1) != "out" }
+            let worked = (be.contains(word(k + 1)) && done(k + 2))
+                || ((["has", "have", "had"].contains(word(k + 1)) || modals.contains(word(k + 1))) && be.contains(word(k + 2)) && done(k + 3))
+            return !tool && ((about && !said) || made || man || worked)
         }
 
         // A symbol whose l was read as a capital I or a 1 ("CI", "C1" for "Cl", "A1" for "Al"), where the sentence speaks
@@ -1370,6 +1782,8 @@ public final class LookupEngine: @unchecked Sendable {
 
         guard let capitals = Self.capitalsReading(of: read) else { return asRead }
         if let r = asRead, r.headword == r.headword.lowercased(), r.headword.caseInsensitiveCompare(read) == .orderedSame { return asRead }
+        // (A measure — "Add 5 Cl of water", read so of "5 cl" — is no word in capitals.)
+        if joined.isEmpty, Self.measured(tokens, at: k, of: text) { return asRead }
         let inCapitals = reading(capitals, over: span.range).flatMap { $0.headword == capitals ? $0 : nil }
         if Self.elementsWithL.contains(read) {
             // Joined to another word, it is as it was read, as it always was ("Al-doped", "Al-Cu", "Al-rich", "Al-Qaeda") —
@@ -1399,6 +1813,57 @@ public final class LookupEngine: @unchecked Sendable {
                        language forced: String? = nil) -> LookupResult? {
         let tokens = WordAt.tokens(in: text)
         guard let k = WordAt.tokenIndex(in: tokens, at: offset) else { return nil }
+        // An element's symbol used as one: the element.
+        if let element = element(at: k, of: tokens, in: text, dicts: dicts, skipCJK: skipCJK, hint: hint, forced: forced) { return element }
+        if let cedilla = Self.withCedilla(tokens[k], in: text),
+           (forced ?? language(around: offset, in: text, allowed: languages(of: dicts)) ?? hint) == "fr",
+           var found = lookup(text: cedilla, offset: offset, in: dicts, skipCJK: skipCJK, hint: hint, language: forced) {
+            found.query = tokens[k].text
+            return found
+        }
+        return written(text: text, offset: offset, tokens: tokens, at: k, in: dicts, skipCJK: skipCJK, hint: hint, forced: forced)
+            .map { Self.inItsCapitals($0, written: tokens[k].text) }
+    }
+
+    /// A French text with "ça" where it has "ca", as much of it is written ("Ca sent le chlore", "comme ca", "Ca y est") —
+    /// one dictionary has "CA", chiffre d'affaires, under these letters, which they opened. Nil where they are no "ça": a
+    /// capital inside its sentence ("Le Ca de la société"), or before a number or a colon ("ca 1900", "Ca : 80 mg/l").
+    private static func withCedilla(_ token: TextSpan, in text: String) -> String? {
+        guard token.text == "ca" || token.text == "Ca" else { return nil }
+        let ns = text as NSString, after = ns.substring(from: NSMaxRange(token.range)).first { !" .\u{a0}".contains($0) }
+        guard after?.isNumber != true, after != ":", after != "=",
+              token.text == "ca" || FormTags.Around(text: text, range: token.range, language: "fr").before(1, clause: true).isEmpty else { return nil }
+        return ns.replacingCharacters(in: token.range, with: token.text == "ca" ? "ça" : "Ça")
+    }
+
+    /// The element a symbol in a sentence stands for, where the sentence uses it as one (`usedAsSymbol`) and the
+    /// dictionaries have something else under its letters — "Cl": cl, centilitre; "Na": n/a; "Mg": mg, milligram —: the
+    /// element's entry, looked up by its name in the sentence's language, with what is found as written a click away.
+    /// Nil for any other word; what is found as written, where that is the element already ("Fe": iron).
+    private func element(at k: Int, of tokens: [TextSpan], in text: String, dicts: [MotDictionary], skipCJK: Bool,
+                         hint: String?, forced: String?) -> LookupResult? {
+        guard let names = Self.elementNames[tokens[k].text] else { return nil }
+        let langs = languages(of: dicts)
+        let key = forced.flatMap { l in langs.contains(l) && langs.filter({ Morphology.supported.contains($0) }).count > 1 ? l : nil }
+        let language = key ?? self.language(around: tokens[k].range.location, in: text, allowed: langs)
+        guard Self.usedAsSymbol(tokens, at: k, of: text, language: language) else { return nil }
+        let asWritten = lookup(tokens: tokens, center: k, of: text, in: dicts, skipCJK: skipCJK, hint: hint, forced: forced)
+        let all = language == "fr" ? names.fr + names.en : names.en + names.fr
+        if let asWritten, all.contains(where: { $0.caseInsensitiveCompare(asWritten.headword) == .orderedSame }) { return asWritten }
+        // An expression it is a word of is what it is there: "Santa Fe", "vitamin C", "Al foil".
+        if let asWritten, asWritten.isPhrase { return nil }
+        for name in all {
+            guard var found = lookup(name, in: dicts, contextLanguage: language, hint: hint, language: forced),
+                  found.headword.caseInsensitiveCompare(name) == .orderedSame else { continue }
+            if let asWritten, !found.alternatives.contains(where: { $0.headword == asWritten.headword }) { found.alternatives.append(asWritten) }
+            return found
+        }
+        return nil
+    }
+
+    /// The word at an offset of a text as it is written (`lookup(text:offset:in:)`).
+    private func written(text: String, offset: Int, tokens: [TextSpan], at k: Int, in dicts: [MotDictionary], skipCJK: Bool,
+                         hint: String?, forced: String?) -> LookupResult? {
         // An elided word that is a word of its own, pointed at: "lorsqu'il" on "lorsqu" is
         // "lorsque" — unless the whole is one word ("presqu'île").
         if let head = WordAt.elidedHead(of: tokens[k], at: offset),
@@ -1417,6 +1882,12 @@ public final class LookupEngine: @unchecked Sendable {
             if parts[j].text == "t", j > 0, j < parts.count - 1 { j = 0 }
             var split = tokens
             split.replaceSubrange(k...k, with: parts)
+            // (A symbol joined to a particle, to other symbols or to what is said of how much of an element a thing has — "a
+            // Mg-ion battery", "the Na-K pump", "a Mg-rich alloy" — is one: not what is joined to any other word,
+            // "Co-located".)
+            if parts.indices.allSatisfy({ $0 == j || Self.particles.contains(parts[$0].text.lowercased()) || Self.elementNames[parts[$0].text] != nil
+                                          || Self.saidOfAnElement.contains(parts[$0].text.lowercased()) }),
+               let element = element(at: k + j, of: split, in: text, dicts: dicts, skipCJK: skipCJK, hint: hint, forced: forced) { return element }
             if let found = lookup(tokens: split, center: k + j, of: text, in: dicts, skipCJK: skipCJK, hint: hint, forced: forced) { return found }
         }
         return lookup(tokens: tokens, center: k, of: text, in: dicts, skipCJK: skipCJK, hint: hint, forced: forced)
@@ -1469,6 +1940,10 @@ public final class LookupEngine: @unchecked Sendable {
                FrenchForms.suisOfSuivre(FormTags.Around(text: text, range: t.range, language: "fr")) {
                 out.removeAll { $0.lowercased() == "être" }
             }
+            // Nor the east or the summer: "dans l'est de la France", "l'été de 2003" were "être de" too.
+            if contextLanguage == "fr", FrenchForms.isEastOrSummer(t.text, around: FormTags.Around(text: text, range: t.range, language: "fr")) {
+                out.removeAll { $0.lowercased() == "être" }
+            }
             lemmaCache[i] = Array(out.prefix(3))
             return lemmaCache[i]!
         }
@@ -1491,6 +1966,12 @@ public final class LookupEngine: @unchecked Sendable {
             classCache[i] = c
             return c
         }
+        /// English: whom or what the sentence names with the word ("Jack", "Paris").
+        func nameClass(_ i: Int) -> NLTag? {
+            guard tokens.indices.contains(i), tokens[i].text != "I", tokens[i].text.first?.isUppercase == true, let r = Range(tokens[i].range, in: text) else { return nil }
+            return Morphology.nameClass(in: text, range: r, language: "en")
+        }
+        func personsName(_ i: Int) -> Bool { nameClass(i) == .personalName }
         let ns = text as NSString
         let phraseDicts = dictionaries(dicts, covering: contextLanguage).filter(\.trustsPhrases)
         func joined(_ t: Int) -> Bool { t + 1 < tokens.count && Phrases.joiner(after: t, in: tokens, of: ns) != nil }
@@ -1532,6 +2013,30 @@ public final class LookupEngine: @unchecked Sendable {
             }
             return !["it", "this", "that", "what", "which", "there"].contains(subject)
         }
+        /// A dictionary has an entry of these very words: "hooked on", "rooted in" — not one that leads to the verb's ("held
+        /// in" is hold in's), nor to the adjective written with a hyphen ("built-in").
+        var ownEntries: [String: Bool] = [:]
+        func ownEntry(_ words: String) -> Bool {
+            let key = Fold.punctuation(words).lowercased()
+            if let known = ownEntries[key] { return known }
+            let own = phraseDicts.contains { d in
+                d.contains(key) && d.articles(for: key, accents: .exact).contains {
+                    $0.anchor == nil && Fold.punctuation($0.headword).lowercased().trimmingCharacters(in: .whitespaces) == key
+                }
+            }
+            ownEntries[key] = own
+            return own
+        }
+        /// An entry of these very words that its dictionary heads as a phrase: Webster's "hooked on", "lost on".
+        func isPhrase(_ words: String) -> Bool {
+            let key = Fold.punctuation(words).lowercased()
+            return phraseDicts.contains { d in
+                d.contains(key) && d.articles(for: key, accents: .exact).contains {
+                    $0.anchor == nil && Fold.punctuation($0.headword).lowercased() == key
+                        && PartOfSpeech.marks(in: $0.html).first?.raw.trimmingCharacters(in: .whitespaces).lowercased() == "phrase"
+                }
+            }
+        }
         func misread(_ c: Phrases.Candidate) -> Bool {
             guard contextLanguage == "en", c.length == 2 else { return false }
             let i = c.span.lowerBound, j = c.span.upperBound
@@ -1557,22 +2062,30 @@ public final class LookupEngine: @unchecked Sendable {
                 for n in [3, 4] where j + n - 1 < tokens.count {
                     guard (j..<(j + n - 1)).allSatisfy({ Phrases.joiner(after: $0, in: tokens, of: ns) == " " }) else { break }
                     let own = (j..<(j + n)).map { Fold.punctuation(tokens[$0].text) }.joined(separator: " ")
+                    // ("The rain set in the moment we left": as soon as — no "in the moment".)
+                    if n == 3, joined(j + 2), ["moment", "minute", "second", "instant"].contains(Phrases.bare(tokens[j + 2].text).lowercased()),
+                       ["i", "you", "he", "she", "it", "we", "they"].contains(Phrases.bare(tokens[j + 3].text).lowercased()) { continue }
                     if phraseDicts.contains(where: { $0.contains(own) }) { return true }
                 }
             }
             // A passive's "in", "on", "at", "for" with a noun phrase says where or what for ("written in pencil", "left on
             // the bus", "sent for repairs", "shot at a studio") — not after the verbs whose expression it is ("was
             // mistaken for her sister", "was based on a true story"). After "through", "with"… the noun is mostly the
-            // expression's own ("was pushed through Parliament"). (The words as written are an entry of their own where a
-            // dictionary has them: "hooked on".)
+            // expression's own ("was pushed through Parliament"). (The words as written are what they are where a dictionary
+            // has an entry of them: "hooked on" — not "held in", which leads to hold in.)
             if let kept = Phrases.keptAfterPassive[particle.lowercased()], lexicalClass(i) == .verb, EnglishForms.isPastParticiple(head),
-               Fold.key(c.text) != Fold.key(asWritten), !lemmas(i).contains(where: { kept.contains($0.lowercased()) }) {
+               Fold.key(c.text) != Fold.key(asWritten) || !ownEntry(c.text), !lemmas(i).contains(where: { kept.contains($0.lowercased()) }) {
                 let before = FormTags.Around(text: text, range: tokens[i].range, language: "en").before(4).filter { !EnglishForms.between.contains($0) }
                 guard let auxiliary = before.first, EnglishForms.beForms.contains(auxiliary) || EnglishForms.getForms.contains(auxiliary) else { return false }
                 guard let next = lexicalClass(j + 1), [.noun, .determiner, .adjective, .number, .personalName, .placeName, .organizationName].contains(next) else { return false }
+                // ("The shirt was put on backward": which way.)
+                if Phrases.bare(tokens[j + 1].text).lowercased() == "backward" { return false }
                 var t = j + 1
+                let which = Phrases.timeOpeners.contains(Phrases.bare(tokens[t].text).lowercased())
                 while t < tokens.count, t <= j + 4 {
-                    if Phrases.timeWords.contains(Phrases.bare(tokens[t].text)) { return false }
+                    let w = Phrases.bare(tokens[t].text)
+                    // ("The changes will be phased in this season", "next term": when, with no preposition.)
+                    if Phrases.timeWords.contains(w) || (which && Phrases.seasons.contains(w)) { return false }
                     guard t + 1 < tokens.count, Phrases.joiner(after: t, in: tokens, of: ns) != nil else { break }
                     t += 1
                 }
@@ -1599,15 +2112,16 @@ public final class LookupEngine: @unchecked Sendable {
         }
         /// English, a word and the particle after it, the word a thing the verb before it is done to, or a determiner, a
         /// word of how many or an adjective names: "They put books on the desk", "some books on display", "put book on
-        /// sale" are books put somewhere — no "book on", to book a place (the review of a979dbf, E06). Not a word the
+        /// sale" are books put somewhere — no "book on", to book a place (the review of a979dbf, E06) —, "the win over
+        /// Denmark" a win — no win over, to persuade. Not a word the
         /// sentence uses as a verb ("We booked on the early train", "You can book on the website", "made her turn on the
         /// light"), nor one that is a noun with the particle ("a day off", "a set-up", "a mix-up", "an add-on"): only a
         /// particle that says where, and no such noun.
         func nounBeforeParticle(_ c: Phrases.Candidate) -> Bool {
             let i = c.span.lowerBound, j = c.span.upperBound
             let particle = Phrases.bare(tokens[j].text).lowercased()
-            guard c.span.count == 2, c.length == 2, i > 0, joined(i - 1), ["on", "in", "onto", "into", "upon", "under", "at"].contains(particle),
-                  lexicalClass(i) == .noun else { return false }
+            guard c.span.count == 2, c.length == 2, i > 0, joined(i - 1), ["on", "in", "onto", "into", "upon", "under", "at", "over"].contains(particle),
+                  lexicalClass(i) == .noun, !doneByWhatAnAdjectiveNames(i) else { return false }
             let words = c.text.lowercased()
             if dicts.contains(where: { $0.contains(words.replacingOccurrences(of: " ", with: "-")) || $0.contains(words.replacingOccurrences(of: " ", with: "")) }) {
                 return false
@@ -1616,12 +2130,55 @@ public final class LookupEngine: @unchecked Sendable {
             // ("her" a thing's or the one a verb makes do it: "made her turn on the light".)
             if before == "her", i > 1, Phrases.bareInfinitiveVerbs.contains(Phrases.bare(tokens[i - 2].text).lowercased()) { return false }
             if Phrases.determiners.contains(before) || Phrases.quantifiers.contains(before) { return true }
+            // ("The chance to noisily slobber over the cakes": how one does it.)
+            if before.hasSuffix("ly"), i > 1, joined(i - 2), Phrases.bare(tokens[i - 2].text).lowercased() == "to" { return false }
             guard let b = lexicalClass(i - 1) else { return false }
             if [.determiner, .number, .adjective].contains(b) { return true }
             // (A verb's thing — not after one that goes with another verb: "will", "can", "to", "let".)
             return b == .verb && !EnglishForms.auxiliaries.contains(before) && !EnglishForms.beForms.contains(before)
                 && !EnglishForms.haveForms.contains(before) && !Phrases.bareInfinitiveVerbs.contains(before)
                 && !["do", "does", "did", "to", "please", "let", "lets", "help", "helps", "helped"].contains(before)
+        }
+        /// English, a name some dictionary writes as one ("check-in", "login", "knock-on"), its words apart between an article and the
+        /// thing whose kind it says: "the check in desk", "the log in page", "a knock on effect", "a drive in movie". One thing
+        /// without an article is no preposition's; what goes without one — "the trade in ivory", "a cut in spending", "a drop in
+        /// prices", "a stay in hospital" — follows words that are things of their own, whose line says which things they are the
+        /// kind of (`Phrases.kinds`): "the trade in value", "a drop in centre", "a stand in teacher".
+        /// - Returns: false where the first word is a thing's name and the second its preposition ("a new take on history"); nil where the
+        ///   words stand in no such place.
+        func saysWhatKind(_ c: Phrases.Candidate, _ thing: ClosedRange<Int>) -> Bool? {
+            let i = c.span.lowerBound, j = c.span.upperBound
+            guard i > 0, joined(i - 1), thing.lowerBound == j + 1, lexicalClass(j + 1) == .noun, Phrases.joiner(after: i, in: tokens, of: ns) == " " else { return nil }
+            func word(_ t: Int) -> String { Phrases.bare(tokens[t].text).lowercased() }
+            let first = word(j + 1), last = word(thing.upperBound), particle = word(j), form = word(i)
+            guard !Phrases.determiners.contains(first), !Phrases.quantifiers.contains(first) else { return nil }
+            let words = c.text.lowercased(), asWritten = form + " " + particle, done = EnglishForms.isPastParticiple(form)
+            // (As a name has it: no "goes on".)
+            guard words == asWritten || done || Phrases.kinds[asWritten] != nil || dicts.contains(where: { $0.contains(form + "-" + particle) }) else { return nil }
+            // (The article, with what else is said of it between: "the online check in desk", "a serious knock on effect" — a thing's name
+            // before a participle has done it: "the others held in reserve".)
+            var a = i - 1
+            while a > 0, a > i - 4, joined(a - 1), case let k = lexicalClass(a), k == .adjective || k == .adverb || (k == .noun && !done),
+                  !Phrases.determiners.contains(word(a)) { a -= 1 }
+            // ("The hotel's check in desk"; "It's live in help", too — not "Let's stay on point".)
+            // ("The hotel's check in counter", "There's check in staff" — "He's right on form".)
+            let whose = ["'s", "’s"].contains { word(a).hasSuffix($0) }
+                && !EnglishForms.subjects.union(["let", "that"]).contains(String(word(a).dropLast(2)))
+            // (Nor "made her turn on lights".)
+            guard Phrases.determiners.contains(word(a)) || whose,
+                  !(["her", "it", "that", "this"].contains(word(a)) && a > 0 && joined(a - 1) && Phrases.bareInfinitiveVerbs.contains(word(a - 1))) else { return nil }
+            // (Or a verb right after the article, as it is written: "the opt in form".)
+            let verbAlone = a == i - 1 && lexicalClass(i) == .verb && words == asWritten && !done
+            let noun = lexicalClass(i) == .noun
+            guard verbAlone || dicts.contains(where: { d in [words, asWritten].contains { d.contains($0.replacingOccurrences(of: " ", with: "-")) || d.contains($0.replacingOccurrences(of: " ", with: "")) } }) else { return nil }
+            if let kinds = Phrases.kinds[words] ?? Phrases.kinds[asWritten] {
+                if kinds.contains(first) || kinds.contains(last) || (kinds.contains("someone") && (Phrases.namesSomeone(first) || Phrases.namesSomeone(last))) { return true }
+                return noun ? false : nil
+            }
+            // ("The check in place", "the phone in question", "a call in advance"; nor when or where it was.)
+            if Phrases.withoutArticle[particle]?.contains(first) == true || Phrases.takesTime(particle, first) || Phrases.whens.contains(first)
+                || (particle == "in" && nameClass(j + 1) == .placeName) { return noun ? false : nil }
+            return true
         }
         /// English, an expression that ends in an article and its word, the word an adjective of the noun after it — a
         /// thing's name the expression would cut in two: "on a high shelf" is no "on a high" (a state of excitement), "in
@@ -1711,6 +2268,61 @@ public final class LookupEngine: @unchecked Sendable {
             if verbs.contains(where: { Self.takingVerbs.contains(between + $0) || Self.takingVerbs.contains($0 + (between.isEmpty ? "" : " " + between.trimmingCharacters(in: .whitespaces))) }) { return true }
             return verbs.contains { verb in phraseDicts.contains { $0.contains(verb + " " + between + article + " " + noun) } }
         }
+        /// English, an idiom that names an outing in a place — the dictionaries have "a walk in the park", a thing done with
+        /// ease —: the idiom where it is said of something — after a verb of being or seeming, "like", "than", "no": "This
+        /// exam was a walk in the park", "felt like a walk in the park", "is no walk in the park" —; the outing everywhere
+        /// else: "I had a walk in the park with our dog", "A walk in the park takes ten minutes", "during our walk in the
+        /// park", "returned from a walk in the park" (the review of e2174df, H09: the verbs and prepositions an outing is
+        /// said with have no list; what is said of a thing has few).
+        func outingSomewhere(_ c: Phrases.Candidate) -> Bool {
+            guard contextLanguage == "en" else { return false }
+            var words = c.text.lowercased().split(separator: " ").map(String.init)
+            if let f = words.first, ["a", "an", "the"].contains(f) { words.removeFirst() }
+            guard words.count >= 3, Phrases.outings.contains(words[0]), Phrases.outingPlaces.contains(words[1]) else { return false }
+            // (An outing has its article there: "run in the family", "walk down the aisle", "walk on eggshells" are what a verb does.)
+            let plain = words.joined(separator: " ")
+            guard ["a", "an", "the"].contains(where: { article in phraseDicts.contains { $0.contains(article + " " + plain) } }) else { return false }
+            func word(_ t: Int) -> String {
+                guard t >= 0, t < tokens.count else { return "" }
+                var w = Fold.punctuation(tokens[t].text).lowercased()
+                // ("isn't", "wasn't": the verb; "it's", "that's", "they're": what is.)
+                if w.hasSuffix("n't") { w.removeLast(3) } else if w.hasSuffix("'s") || w.hasSuffix("'re") || w.hasSuffix("'m") { return "be" }
+                return w
+            }
+            guard let n = c.span.first(where: { word($0) == words[0] || lemmas($0).contains { $0.lowercased() == words[0] } }) else { return false }
+            var d = n
+            if n > 0, joined(n - 1), Phrases.determiners.contains(word(n - 1)) || ["no", "any", "another"].contains(word(n - 1)) { d = n - 1 }
+            // (Whose, which: an outing one had — "our walk in the park", "that walk in the park".)
+            if d < n, !["a", "an", "no", "any", "another"].contains(word(d)) { return true }
+            var s = d - 1, like = false, denied = d < n && word(d) == "no"
+            let hedges: Set<String> = ["not", "never", "hardly", "exactly", "really", "just", "quite", "certainly", "definitely", "probably",
+                                       "still", "always", "also", "only", "almost", "simply", "such", "more", "much", "like", "than", "as",
+                                       "anything", "but", "going", "to"]
+            while s >= 0, joined(s), hedges.contains(word(s)) {
+                if ["like", "than", "as"].contains(word(s)) { like = true }
+                if ["not", "never", "hardly"].contains(word(s)) { denied = true }
+                s -= 1
+            }
+            // (Said by itself: "Not exactly a walk in the park.", "Like a walk in the park.")
+            guard s >= 0, joined(s) else { return !(like || denied) }
+            // ("I like a walk in the park", "We would like a walk" never come here: what one likes is a thing taken, above.)
+            let before = word(s), subject = word(s - 1)
+            if Phrases.linkingVerbs.contains(before) {
+                // ("There was a walk in the park that day": one took place; "We felt like a walk in the park": one was wanted.)
+                if subject == "there" { return true }
+                if like, ["feel", "feels", "felt"].contains(before), ["i", "we", "you", "he", "she", "they"].contains(subject) { return true }
+                return false
+            }
+            // (A likeness after any verb: "treated it like a walk in the park", "easier than a walk in the park".)
+            if like { return false }
+            // (Asked: "Was it a walk in the park?", "Is the exam a walk in the park?")
+            var q = s, passed = 0
+            while q > 0, passed < 4, joined(q - 1), case let k = lexicalClass(q), k == .noun || k == .pronoun || k == .determiner || k == .adjective { q -= 1; passed += 1 }
+            if passed > 0, Phrases.linkingVerbs.contains(word(q)), q == 0 || !joined(q - 1) { return false }
+            // (What something is made, found or called: "makes life a walk in the park", "found the exam a walk in the park" — not
+            // "gave the dog a walk in the park".)
+            return !(passed > 0 && Phrases.makingSuch.contains(word(q)))
+        }
         /// An idiom that names a thing — the dictionaries have it with its article: "a walk in the park" —, its first word
         /// said as a verb: "I like to walk in the park", "I walk in the park every morning", "People walk in the park". No
         /// thing is named there: the verb is itself, and the words after it theirs. Named, it has its determiner — "It was
@@ -1741,6 +2353,62 @@ public final class LookupEngine: @unchecked Sendable {
             func named(after t: Int) -> Bool {
                 goesOn(t) && lexicalClass(t + 1) == .noun && !Phrases.whens.contains(Phrases.bare(tokens[t + 1].text).lowercased())
             }
+            // An expression of turning on someone, whose verb and particle are what a thing does by itself (`Phrases.turnedOn`):
+            // done to someone where the sentence names someone after it — "on me", "on his boss", "on her new colleague",
+            // "on his own brother" —; what a thing does — "The alarm", "My phone alarm", "it" — is done somewhere or at
+            // some time, whatever follows: "on my phone", "on the fridge", "on arrival", "on New Year’s Eve" (the review of
+            // e2174df, H07: no list of places has them all). Else, as below.
+            if Phrases.turnedOn.contains(c.text.lowercased()) {
+                /// Someone, said after the preposition by a word that stands for one: "on me", "on her", "on everyone".
+                func someoneMeant() -> Bool {
+                    let t = j + 1
+                    guard t < tokens.count else { return false }
+                    let first = Phrases.bare(tokens[t].text).lowercased()
+                    if Phrases.persons.contains(first), !["it", "itself", "something", "everything"].contains(first) { return true }
+                    return first == "her" && !(goesOn(t) && [.noun, .adjective].contains(lexicalClass(t + 1)))
+                }
+                /// Someone, named by what they are, with whose or which: "on his boss", "on her new colleague", "on the referee".
+                func someoneNamed() -> Bool {
+                    var t = j + 1
+                    guard t < tokens.count else { return false }
+                    var passed = 0, whose = false
+                    while passed < 4, goesOn(t), case let w = Phrases.bare(tokens[t].text).lowercased(),
+                          Phrases.determiners.contains(w) || Phrases.quantifiers.contains(w) || w == "own" || w == "whole"
+                            || lexicalClass(t) == .adjective {
+                        if Phrases.possessives.contains(w) { whose = true }
+                        t += 1; passed += 1
+                    }
+                    let name = Phrases.bare(tokens[t].text).lowercased()
+                    // (Not what a thing of someone's is — "on the coach station" —, nor where one is: "on the coach" is a bus,
+                    // "on his coach" who trains him.)
+                    return (Phrases.namesSomeone(name) || personsName(t)) && !named(after: t) && (whose || !Phrases.placesOn.contains(name))
+                }
+                /// What does it, where the sentence says a thing: the word before the verb — past "has", "will", "suddenly" —
+                /// a thing's name in small letters that names no one, or "it", "this", "that", "which".
+                /// (`named`: by a noun, not only by a word that stands for one.)
+                func aThingDoesIt(named: Bool) -> Bool {
+                    var s = i - 1, passed = 0
+                    while s >= 0, passed < 3, joined(s), case let w = Phrases.bare(tokens[s].text).lowercased(),
+                          EnglishForms.auxiliaries.contains(w) || EnglishForms.haveForms.contains(w) || EnglishForms.beForms.contains(w)
+                            || w == "not" || w == "n't" || lexicalClass(s) == .adverb { s -= 1; passed += 1 }
+                    guard s >= 0, joined(s) else { return false }
+                    let raw = Fold.punctuation(tokens[s].text), w = raw.lowercased()
+                    if ["it", "this", "that", "which"].contains(w) { return true }
+                    // (A capital is a name's, but where every sentence has one: "Rain came down on the town", "Trump went off on the reporter".)
+                    let first = s == 0 || !joined(s - 1)
+                    guard named, lexicalClass(s) == .noun, !Phrases.namesSomeone(w), !Phrases.persons.contains(w), !Phrases.bodies.contains(w), !personsName(s) else { return false }
+                    // ("Beijing will come down on the banks": no dictionary writes it small.)
+                    guard raw == w || (first && phraseDicts.contains { $0.spells(w) }) else { return false }
+                    return Phrases.goesByItself.contains(w) || !someoneNamed()
+                }
+                // (What stands for a thing, then for someone: "It went off on me" is no anger, "The boss went off on me" is.
+                // Then the names: a thing's before the verb, which does it wherever — "on board the ship", "on the
+                // server" —, and someone's after the preposition.)
+                if aThingDoesIt(named: false) { return true }
+                if someoneMeant() { return false }
+                if aThingDoesIt(named: true) { return true }
+                if someoneNamed() { return false }
+            }
             // What the dictionaries have as said with the preposition — "on holiday", "on purpose", "on the spot" — where
             // no thing's name goes on after it ("on the whole" is not "on the whole thing").
             for n in [2, 3, 4] where j + n - 1 < tokens.count {
@@ -1766,7 +2434,13 @@ public final class LookupEngine: @unchecked Sendable {
                     t += 1
                     continue
                 }
-                if w == "own" { return possessive }
+                // ("on his own", "on his own terms" — not "on his own brother", "on her own little sister", which say whom.)
+                if w == "own" {
+                    var n = t + 1
+                    if goesOn(t), n < tokens.count, lexicalClass(n) == .adjective, goesOn(n) { n += 1 }
+                    guard goesOn(t), n < tokens.count, Phrases.namesSomeone(Phrases.bare(tokens[n].text).lowercased()) else { return possessive }
+                    return false
+                }
                 if Phrases.persons.contains(w) { return false }
                 if w == "her", !(goesOn(t) && [.noun, .adjective].contains(lexicalClass(t + 1))) { return false }
                 if Phrases.determiners.contains(w) || Phrases.quantifiers.contains(w) || [.determiner, .adjective, .number].contains(lexicalClass(t)) {
@@ -1780,32 +2454,441 @@ public final class LookupEngine: @unchecked Sendable {
             }
             return false
         }
+        /// English, a verb and a preposition after it that the dictionaries have as an expression, where the preposition
+        /// begins an amount: "The price dropped by half", "by 10 %", "by five degrees" say by how much — no "drop by", a
+        /// visit —; "The heart beats about seventy times a minute", "walked about five miles", "took about four hours"
+        /// about how many — no "beat about" —; "The sun set at eight", "at 8 pm" when — no "set at" (the review of e2174df, H07). Things that are
+        /// counted, and how often, leave the expression its own: "dropped by two shops", "dropped by three times", "turned
+        /// around three times", "looked at five houses".
+        func amountFollows(_ c: Phrases.Candidate) -> Bool {
+            let i = c.span.lowerBound, j = c.span.upperBound
+            guard contextLanguage == "en", c.length == 2, j == i + 1, j + 1 < tokens.count else { return false }
+            let preposition = Phrases.bare(tokens[j].text).lowercased()
+            let verbs = [Phrases.bare(tokens[i].text).lowercased()] + lemmas(i).map { $0.lowercased() }
+            // ("They have over ten shops", "It took over an hour": more than. "They took over ten shops" is taking over.)
+            let more = preposition == "over" && verbs.contains(where: Phrases.overAnAmount.contains)
+            guard ["by", "about", "around", "at"].contains(preposition) || more
+                    || (preposition == "over" && verbs.contains(where: Phrases.lastingVerbs.contains)) else { return false }
+            // (A sum of money is written with its sign, before the number or as the word's first letter.)
+            let signs = "$€£¥"
+            let gap: String = {
+                let a = tokens[j].range, b = tokens[j + 1].range
+                return b.location >= a.location + a.length ? ns.substring(with: NSRange(location: a.location + a.length, length: b.location - a.location - a.length)) : ""
+            }()
+            guard Phrases.joiner(after: j, in: tokens, of: ns) == " " || (gap.count == 2 && gap.hasPrefix(" ") && signs.contains(gap.last!)) else { return false }
+            func goesOn(_ t: Int) -> Bool { joined(t) && Phrases.joiner(after: t, in: tokens, of: ns) == " " }
+            func word(_ t: Int) -> String { t < tokens.count ? Phrases.bare(tokens[t].text).lowercased() : "" }
+            var t = j + 1
+            // (What says the number is not exact, or how it compares: "by about a third", "by almost half", "by more than 10 %".)
+            let roughly: Set<String> = ["about", "around", "almost", "nearly", "roughly", "approximately", "exactly", "just", "only",
+                                        "over", "under", "more", "less", "than", "up", "to", "as", "much", "least", "most"]
+            while t <= j + 3, roughly.contains(word(t)), goesOn(t) { t += 1 }
+            guard t < tokens.count else { return false }
+            // (Asked to, or not: "Drop by around five".)
+            if preposition == "by", verbs[0] == "drop", i == 0 || !joined(i - 1) || ["to", "please", "just", "always", "can", "could", "will", "i'll"].contains(word(i - 1)),
+               ["around", "about", "at"].contains(word(j + 1)) { return false }
+            // (How much, with no number: "by a lot", "by a factor of two".)
+            if preposition == "by", word(t) == "a", goesOn(t), ["lot", "little", "bit", "factor", "fraction", "margin"].contains(word(t + 1)) { return true }
+            if ["a", "an", "the"].contains(word(t)), goesOn(t),
+               Phrases.fractions.contains(word(t + 1)) || Phrases.numberWords.contains(word(t + 1)) { t += 1 }
+            // (How long, after a verb that says it: "It takes about an hour", "slept around half a day", "lasted about four
+            // hours" — "hung around for hours", "hung around three hours" are hanging around.)
+            let lasts = ["about", "around", "over"].contains(preposition) && verbs.contains(where: Phrases.lastingVerbs.contains)
+            if lasts {
+                let one = word(t) == "half" && goesOn(t) ? t + 1 : t
+                if ["a", "an"].contains(word(one)), goesOn(one), Phrases.timeUnits.contains(word(one + 1)) { return true }
+            }
+            func figures(_ t: Int) -> String { String(tokens[t].text.drop { signs.contains($0) }) }
+            func isNumber(_ t: Int) -> Bool {
+                guard t < tokens.count else { return false }
+                return figures(t).first?.isNumber == true || Phrases.numberWords.contains(word(t))
+            }
+            let start = tokens[t].range.location
+            let money = tokens[t].text.first.map(signs.contains) == true
+                || (start > 0 && signs.unicodeScalars.contains { $0.value == UInt32(ns.character(at: start - 1)) })
+            let first = t
+            var fraction = Phrases.fractions.contains(word(t))
+            guard fraction || isNumber(t) else { return false }
+            /// The last of a number's figures, its own point or comma among them: "12.5", "1,500".
+            func figuresEnd(_ t: Int) -> Int {
+                var t = t
+                while t + 1 < tokens.count, tokens[t + 1].text.first?.isNumber == true, case let from = NSMaxRange(tokens[t].range),
+                      tokens[t + 1].range.location == from + 1, ".,".contains(ns.substring(with: NSRange(location: from, length: 1))) { t += 1 }
+                return t
+            }
+            t = figuresEnd(t)
+            let one = t
+            // (A number of several words: "one hundred", "one half", "3 million", "two and a half".)
+            while goesOn(t) {
+                if isNumber(t + 1) || Phrases.fractions.contains(word(t + 1)) { t += 1 }
+                else if word(t + 1) == "and", goesOn(t + 1), word(t + 2) == "a", goesOn(t + 2), Phrases.fractions.contains(word(t + 3)) { t += 3 }
+                else if word(t + 1) == "and", goesOn(t + 1), isNumber(t + 2) { t += 2 }
+                else { break }
+                if Phrases.fractions.contains(word(t)) { fraction = true }
+            }
+            let raw = figures(first), w = word(first)
+            let end = tokens[t].range.location + tokens[t].range.length
+            let next = goesOn(t) ? word(t + 1) : ""
+            let percent = tokens[t].text.hasSuffix("%") || ["percent", "per"].contains(next)
+                || (end < ns.length && ns.substring(with: NSRange(location: end, length: Swift.min(2, ns.length - end))).trimmingCharacters(in: .whitespaces).hasPrefix("%"))
+            // (Nothing of the sentence after it: "dropped by 20.", "set at eight.")
+            let last = !joined(t)
+            switch preposition {
+            case "by":
+                // (Not how often, nor things counted: "dropped by three times", "dropped by two shops". A number that ends its
+                // clause, or with its sign after it — "by 20.", "by 10% in May" — is how much.)
+                return fraction || money || Phrases.measures.contains(next) || last
+            case "about", "around":
+                // (A size, or how often in a time: "about five miles", "about seventy times a minute".)
+                return percent || money || Phrases.measures.contains(next) || (lasts && Phrases.timeUnits.contains(next))
+                    || (Phrases.timeUnits.contains(next) && goesOn(t + 1) && ["per", "a", "an", "each", "every"].contains(word(t + 2)))
+            case "over":
+                return more || (lasts && Phrases.timeUnits.contains(next))
+            default:
+                // (An hour: "at eight", "at 8 pm", "at 8:30" — not a year, nor things counted, nor a rate: "running at 3%".)
+                guard one == t, !percent else { return false }
+                let hour = Phrases.numberWords.contains(w) ? ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"].contains(w)
+                    : raw.contains(":") || (Int(raw).map { (1...24).contains($0) } ?? false)
+                return hour && (last || ["am", "pm", "a.m", "p.m", "o'clock", "o’clock", "sharp"].contains(next))
+            }
+        }
+        /// English, a verb and the particle after it, a thing's name right after them, where the particle is the thing's
+        /// preposition: "The kids stayed in the car", "She fell off the ladder", "The sun sets in the west" are staying, in
+        /// the car — no "stay in", not to go out. The dictionaries tell: an expression they write with no object ("stay in",
+        /// "cut in (on sb/sth)", an "intransitive verb") has none there, and one they write with an object ("check sth↔in",
+        /// "go off sb/sth") may have it: "She called off the game", "He got off the train". Some take an object of few kinds
+        /// only (`Phrases.takes`), few take one after "in" (`Phrases.takesAfterIn`), some verbs go up, down, over and across
+        /// a place, and a passive's "by" says by whom.
+        func prepositionOfTheThing(_ c: Phrases.Candidate) -> Bool {
+            let i = c.span.lowerBound, j = c.span.upperBound
+            let written = c.text.lowercased().split(separator: " ").map(String.init)
+            guard contextLanguage == "en", written.count == 2, j == i + 1 else { return false }
+            // (Someone's name: "The blow knocked Jack off balance", "They picked Mark up at six".)
+            if i > 0, joined(i - 1), Phrases.particles.contains(tokens[j].text), personsName(i) { return true }
+            // (Born is an entry's own word, or the verb: "born of", "born on a Monday" — no bear on, to have to do with.)
+            if written[0] == "born", !ownEntry(c.text) { return true }
+            let particle = Phrases.bare(tokens[j].text).lowercased(), head = Phrases.bare(tokens[i].text).lowercased()
+            let bases = lemmas(i).map { $0.lowercased() }
+            let forms = bases.contains(written[0]) || bases.isEmpty ? [written[0]] : Array(bases.prefix(2)) + [written[0]]
+            if forms.contains(where: { Phrases.apart.contains($0 + " " + particle) }), joined(j) { return true }
+            if forms.contains(where: { Phrases.wherever.contains($0 + " " + particle) }) { return false }
+            guard let thing = c.thing else { return false }
+            if let kind = saysWhatKind(c, thing) { return !kind }
+            func word(_ t: Int) -> String { Phrases.bare(tokens[t].text).lowercased() }
+            /// The word that says what the thing is, its name's last: "the court documents" are no court. After a word of how much, the
+            /// thing's own: "a cup of sugar", "a pair of shoes".
+            let named: Int = {
+                let t = thing.upperBound
+                // ("Lay on the floor groaning", "on the mat sleeping": what one does there, a noun to the tagger.)
+                if t > thing.lowerBound, EnglishForms.isDoing(word(t)), !Phrases.somewhere.contains(word(t)), Phrases.somewhere.contains(word(t - 1)) { return t - 1 }
+                guard Phrases.howMuch.contains(word(t)), t + 2 < tokens.count, joined(t), word(t + 1) == "of", joined(t + 1) else { return t }
+                // ("Fell over a chunk of ice", "a pile of sand": over the thing it makes — "slipped on a piece of ice", there.)
+                if particle == "over", Phrases.lumps.contains(word(t)) { return t }
+                var u = t + 2, found: Int?
+                while u < tokens.count, u <= t + 6, joined(u - 1) {
+                    if lexicalClass(u) == .noun { found = u }
+                    else if found != nil || !(Phrases.determiners.contains(word(u)) || [.determiner, .adjective, .number].contains(lexicalClass(u) ?? .otherWord)) { break }
+                    u += 1
+                }
+                return found ?? t
+            }()
+            let what = word(named)
+            /// The thing has one of these in its name: "the remaining egg whites".
+            func isOne(of things: Set<String>) -> Bool { thing.contains { things.contains(word($0)) } || things.contains(what) }
+            /// The thing is somewhere, one of these places: "the back door" is no back.
+            func isPlace(_ places: Set<String>) -> Bool { places.contains(what) }
+            /// The thing is a time, which the preposition takes with nothing between ("moved on Monday", "called in June", "moved in
+            /// 1990") or whole: "Prices changed over the last few years", "called in the evening", "in the early 1970s" — not
+            /// "took on Saturday staff", "resulted in the coldest winter", "put in the hours", "went through a period of
+            /// doubt", nor the parts of a date, "fill in the day and month".
+            func isTime() -> Bool {
+                // ("Put in time and effort", "filled in time until the train came", "put in hours of work": what is put, or filled —
+                // "It was put in time for the show".)
+                if particle == "in", thing.count == 1, what == "time" || Phrases.spans.contains(what) { return !["put", "fill"].contains(where: forms.contains) || passive() }
+                if ["in", "on", "at"].contains(particle), Phrases.takesTime(particle, word(thing.lowerBound)),
+                   thing.count == 1 || Phrases.whens.contains(what) || Phrases.periods.contains(what) || Phrases.timeWords.contains(what) || Phrases.timeUnits.contains(what) { return true }
+                if particle == "in", let year = Int(tokens[thing.lowerBound].text), (1000...2100).contains(year) { return true }
+                let last = word(thing.upperBound)
+                guard Phrases.periods.contains(last) || (last.first?.isNumber == true && last.hasSuffix("0s")) else { return false }
+                if particle == "over" { return !forms.contains("preside") }
+                if thing.count == 2, ["day", "week", "month", "year"].contains(last), joined(thing.upperBound), ["and", "or"].contains(word(thing.upperBound + 1)) { return false }
+                return particle == "in" && ["the", "this", "that", "these", "those"].contains(word(thing.lowerBound))
+                    && thing.dropFirst().dropLast().allSatisfy { Phrases.whichPeriod.contains(word($0)) || Phrases.numberWords.contains(word($0)) || lexicalClass($0) == .number }
+            }
+            /// Said of what something was done to: "was stopped by the police", "got caught by the rain".
+            func passive() -> Bool {
+                guard EnglishForms.isPastParticiple(head) else { return false }
+                let before = FormTags.Around(text: text, range: tokens[i].range, language: "en").before(5)
+                    .filter { !EnglishForms.between.contains($0) && !($0.count > 3 && $0.hasSuffix("ly")) }
+                guard let auxiliary = before.first else { return false }
+                return EnglishForms.beForms.contains(auxiliary) || EnglishForms.getForms.contains(auxiliary)
+            }
+            if particle == "by" {
+                if passive() { return true }
+                if thing.count == 1, Phrases.transport.contains(word(thing.lowerBound)) { return true }
+                // ("He called by the house": went there — "the meeting called by the school" is whose.)
+                if forms.contains("call"), isPlace(Phrases.somewhere), i > 0, joined(i - 1),
+                   head != "called" || EnglishForms.subjects.contains(word(i - 1)) || personsName(i - 1) { return false }
+            }
+            /// The word before the verb, and what comes after the thing, up to four words.
+            let before = i > 0 && joined(i - 1) ? word(i - 1) : ""
+            let tail = ((thing.upperBound + 1)..<Swift.max(thing.upperBound + 1, Swift.min(tokens.count, thing.upperBound + 5))).prefix { joined($0 - 1) }.map(word)
+            /// The word is a thing there, by what comes before it: "a drop in prices", "the oil trade in the region" — "Most phones pack
+            /// in…", "Then pile in the meat", "to cash in", whatever the tagger has.
+            func isThing() -> Bool {
+                guard lexicalClass(i) == .noun, !before.isEmpty, before != "to", !EnglishForms.subjects.contains(before), !EnglishForms.auxiliaries.contains(before),
+                      lexicalClass(i - 1) != .adverb else { return false }
+                // ("The trip packs in a variety of sights": what the one before it does.)
+                if !bases.contains(head), EnglishForms.thirdPerson(FormTags.Around(text: text, range: tokens[i].range, language: "en")).isVerb { return false }
+                let several = (EnglishForms.isSeveral(before) && !["sales", "arms", "goods", "sports", "savings", "shares", "bonds", "securities"].contains(before))
+                    || (i > 1 && joined(i - 2) && word(i - 2) == "and")
+                return !(several && (bases.isEmpty || bases.contains(head)))
+            }
+            // ("Light on facts", "very light on detail": an adjective.)
+            let light = head == "light" && (lexicalClass(i) == .adjective || Phrases.linkingVerbs.contains(before) || ["very", "too", "so", "quite", "a"].contains(before))
+            if !light, let key = forms.lazy.map({ $0 + " " + particle }).first(where: { Phrases.takes[$0] != nil }), let takes = Phrases.takes[key] {
+                let last = word(thing.upperBound)
+                // (By who or what does it: "We happened on a little village" — "It happened on the road" —, "A lot rides on the next few
+                // days", "Her eye lit on a hole"; and "They wait on her hand and foot".)
+                if key == "happen on", ["i", "we", "you", "he", "she", "they", "who"].contains(before) || Phrases.namesSomeone(before) || (i > 0 && personsName(i - 1)) { return false }
+                // ("It all hangs on the vote" — "They all waited on the pier".)
+                if ["ride on", "hang on", "wait on"].contains(key), ["lot", "much", "everything", "nothing", "plenty"].contains(before)
+                    || (before == "all" && i > 1 && word(i - 2) == "it") { return false }
+                if key == "light on", ["eye", "eyes", "gaze", "glance"].contains(before) { return false }
+                /// Who or what does it, before "suddenly", "had", "will"; -1 where nothing is said before the verb.
+                let doer: Int = {
+                    var w = i - 1
+                    while w > 0, joined(w), lexicalClass(w) == .adverb || EnglishForms.auxiliaries.contains(word(w)) || EnglishForms.haveForms.contains(word(w)) { w -= 1 }
+                    return w
+                }()
+                let bySomeone = doer >= 0 && (["i", "we", "you", "he", "she", "they", "who"].contains(word(doer)) || Phrases.namesSomeone(word(doer)) || personsName(doer))
+                // ("We suddenly came on an old church in the woods": found it — "They came on the bus", "Come on the tour".)
+                if key == "come on", bySomeone, thing.count > 1, Phrases.determiners.contains(word(thing.lowerBound)), head == "came" || word(thing.lowerBound) != "the",
+                   !Phrases.comingOn.contains(what), !Phrases.isOrdinal(what) { return false }
+                // ("The key broke in the lock", "Something broke in the engine": what broke there — "They broke in the door".)
+                if key == "break in", !bySomeone, doer >= 0, lexicalClass(doer) == .noun || ["it", "something", "nothing", "which", "that"].contains(word(doer)), isPlace(Phrases.brokenIn) { return true }
+                if key == "wait on", tail.contains("hand") || what == "hand", tail.contains("foot") { return false }
+                // ("Slipped on her headphones": what is one's own is worn.)
+                if key == "slip on", Phrases.possessives.contains(word(thing.lowerBound)), !isPlace(Phrases.somewhere), !Phrases.notWorn.contains(what) { return false }
+                func someone() -> Bool {
+                    (Phrases.persons.contains(last) && last != "it") || (last == "her" && thing.count == 1) || Phrases.namesSomeone(last) || personsName(thing.upperBound) || personsName(thing.lowerBound)
+                }
+                // (What one sits on for months is no chair: "He sat on it for months".)
+                if key == "sit on", !isPlace(Phrases.somewhere), joined(thing.upperBound), word(thing.upperBound + 1) == "for",
+                   (2...4).contains(where: { thing.upperBound + $0 < tokens.count && ["days", "weeks", "months", "years", "ages", "decades"].contains(word(thing.upperBound + $0)) }) { return false }
+                // ("Paid in four hundred pounds", "a hundred euros": so much of it — "paid in dollars", how.)
+                if particle == "in", !passive(),
+                   let money = thing.first(where: { t in !["a", "some"].contains(word(t)) && !Phrases.quantifiers.contains(word(t)) && !Phrases.numberWords.contains(word(t)) && lexicalClass(t) != .number }),
+                   money > thing.lowerBound, Phrases.currencies.contains(word(money)), money == thing.upperBound || Phrases.whens.contains(word(money + 1)) { return false }
+                guard let but = Phrases.taking.but[key] else {
+                    if isOne(of: takes) || (key == "work in" && thing.contains { ["extra", "more", "another", "quick"].contains(word($0)) }) { return false }
+                    if takes.contains("midnight"), lexicalClass(thing.lowerBound) == .number { return false }
+                    return !(takes.contains("someone") && someone())
+                }
+                // (The noun: "a drop in prices", "the trade in ivory".)
+                if particle == "in", isThing() { return true }
+                if isTime() { return true }
+                let begins = word(thing.lowerBound)
+                // ("Pack in a week of fun", "built in an extra week", "work in one more interview": how much of it, or more.)
+                let more = !isPlace(Phrases.somewhere) && !isPlace(but) && thing.contains { ["extra", "additional", "more", "another", "spare", "free"].contains(word($0)) }
+                let counted = ["a", "an"].contains(begins) || lexicalClass(thing.lowerBound) == .number
+                if particle == "in", more || (counted && (Phrases.periods.contains(last) || Phrases.timeUnits.contains(last)) && tail.first == "of") { return false }
+                // ("Packed in 50,000 fans": the number's own comma ends the thing's name.)
+                let next = tokens[thing.upperBound].range.location + tokens[thing.upperBound].range.length
+                let counts = next + 1 < ns.length && [",", "."].contains(ns.substring(with: NSRange(location: next, length: 1)))
+                    && (ns.substring(with: NSRange(location: next + 1, length: 1)).first?.isNumber ?? false)
+                let bare = !Phrases.determiners.contains(begins) && !Phrases.quantifiers.contains(begins) && !["all", "every", "everything", "extra", "more"].contains(begins)
+                if bare, Phrases.takesTheNamed.contains(key) { return true }
+                if isOne(of: takes) || (takes.contains("someone") && someone()) { return false }
+                if bare, Phrases.takesTheNamedOrListed.contains(key) { return true }
+                // (A house "built in the valley", said right after it: what was done to it.)
+                if key == "build in", i > 0, joined(i - 1), lexicalClass(i - 1) == .noun, !Phrases.namesSomeone(word(i - 1)) { return true }
+                if isPlace(Phrases.somewhere) || isPlace(but) || Phrases.placeAdverbs.contains(what) { return true }
+                // ("Bought in Paris" — "We stand by Israel" is standing by it.)
+                return particle == "in" ? nameClass(thing.upperBound) == .placeName || isPlace(Phrases.someway) || Phrases.whens.contains(what) || Phrases.periods.contains(what) || (tokens[thing.lowerBound].text.first?.isNumber == true && thing.count == 1 && !counts)
+                    : Phrases.whens.contains(what)
+            }
+            // ("The enemy fell on the village at dawn".)
+            if particle == "on", forms.contains("fall"), Phrases.attackers.contains(before), isPlace(Phrases.attacked) { return false }
+            // ("Put in some water", "We put in a new bath": what is put there.)
+            if let places = forms.lazy.compactMap({ Phrases.saidOfPlaces[$0 + " " + particle] }).first, isPlace(places) {
+                // (… and "a box of chocolates", "a bag of ice".)
+                return !(["put", "throw", "mix"].contains(where: forms.contains) && (["some", "more", "enough", "extra"].contains(word(thing.lowerBound))
+                    || (["a", "an"].contains(word(thing.lowerBound)) && tail.first == "of") || thing.contains { word($0) == "new" }))
+            }
+            if isTime() { return !(particle == "in" && forms.contains(where: Phrases.ushering.contains)) }
+            if forms.contains(where: { Phrases.takesAnyway.contains($0 + " " + particle) }), forms.contains("shear") || !isPlace(Phrases.somewhere.subtracting(["computer", "computers", "laptop", "phone", "website", "internet", "web"])) { return false }
+            // ("Later on that day", "later on the same day", "later on tonight": of the word before it — "early on account of illness", "later on the landline" are not.)
+            if Phrases.saidOfWhen.contains(head) {
+                guard particle == "on" else { return false }
+                // (Nor is a verb a thing, a noun to the tagger: "Stopping it early on means a great deal", "Starting early on helps", "The injury
+                // early on cost them the match" — "early on grounds of ill health", "years later on terms agreed by both", "Early on Monday the
+                // police came" are. Nor "on access", "on progress", though a French dictionary has "accès" and "progrès".)
+                let first = word(thing.lowerBound), next = tail.first ?? ""
+                if thing.count == 1, next != "of", !EnglishForms.isPastParticiple(next),
+                   (first.hasSuffix("s") && !first.hasSuffix("ss") && lemmas(thing.lowerBound).contains { EnglishForms.isVerbToo($0) })
+                    || ((Phrases.determiners.contains(next) || ["him", "them", "us", "me"].contains(next)) && EnglishForms.isVerbToo(first)) { return false }
+                return !["this", "that", "today", "tonight"].contains(first) && !(first == "the" && thing.count > 1 && word(thing.lowerBound + 1) == "same")
+            }
+            let moving = forms.contains(where: Phrases.movingVerbs.contains), one = ["a", "an", "some", "several"].contains(word(thing.lowerBound))
+            // ("Came across a small town", "stumbled across a hidden courtyard" are finding one; "came across the bridge" is crossing it.)
+            // (Searched, or cleaned: "went through the house room by room", "going through my room looking for keys", "went over the floor
+            // with a mop".)
+            if ["through", "over"].contains(particle), forms.contains("go"),
+               (tail.count > 2 && tail[1] == "by" && tail[2] == tail[0]) || tail.contains("looking") || tail.contains("searching") || tail.contains(where: Phrases.cleaners.contains) { return false }
+            // (Nor "went over the room again", which is searched, "turned over the garden", which is dug, "came across the old road by chance".)
+            if moving, ["over", "across"].contains(particle), isPlace(Phrases.crossed),
+               !(particle == "over" && ((forms.contains("go") && what == "room") || (forms.contains("turn") && ["room", "garden", "field", "fields", "lawn"].contains(what)))),
+               !(particle == "across" && forms.contains(where: { ["come", "stumble"].contains($0) })
+                 && (one || (tail.contains("by") && tail.contains { ["chance", "accident", "luck", "coincidence"].contains($0) }))) { return true }
+            if moving, ["up", "down"].contains(particle), isPlace(forms.contains("turn") ? Phrases.turnings : Phrases.waysUpAndDown) { return true }
+            if moving, ["around", "round"].contains(particle), isPlace(Phrases.turnedAround) { return true }
+            // (But "a murmur ran through the crowd", "The bill went through the House".)
+            if moving, particle == "through", !forms.contains("pass"), isPlace(Phrases.passedThrough),
+               !(forms.contains("run") && ["crowd", "crowds"].contains(what)), !(what == "house" && tokens[named].text.hasPrefix("House")) { return true }
+            // ("High in fat", "low in calories", "high on drugs" — "high in the sky", "low in the water", "high on her list" say where.)
+            // ("High in the kind of fat you need" is not.)
+            if light || ["high", "low", "rich", "poor"].contains(head), ["in", "on"].contains(particle), Phrases.determiners.contains(word(thing.lowerBound)),
+               !Phrases.namesSomeone(what), particle == "on" || isPlace(Phrases.somewhere) || ["hierarchy", "rankings", "ranking", "standings", "polls", "charts"].contains(what) { return true }
+            // (An adjective made of the verb, an entry of its own: "engrossed in her book".)
+            if particle == "in", !forms.contains(where: Phrases.takesAfterIn.contains) {
+                return !(written[0] == head && !bases.contains(head) && EnglishForms.isPastParticiple(head) && ownEntry(c.text))
+            }
+            // (The system's dictionary last, whose answer takes a page read: none is needed where another writes it with its object.)
+            var places = ObjectPlaces()
+            for d in phraseDicts.filter({ !($0 is SystemDictionary) }) + phraseDicts.filter({ $0 is SystemDictionary }) where !places.contains(.after) {
+                for f in forms where !places.contains(.after) { places.formUnion(d.objectPlaces(of: f, with: particle)) }
+            }
+            // Written as an adjective made of the verb is: that one, where the thing after it is what it takes ("deeply rooted in
+            // our society", "people hooked on drugs"), or the verb's own expression, where the verb has the thing for its
+            // object — "I switched on the light", "She mixed up the names", "He worked up an appetite" are switch on, mix up,
+            // work up.
+            if !bases.contains(written[0]), written[0] == head, EnglishForms.isPastParticiple(head) {
+                // (Webster's "hooked on", "stuck on" are phrases that take the thing, said of whoever is: "people hooked on drugs" —
+                // not "he hooked on the trailer". "Switched on" is an adjective, which takes none.)
+                let own = ownEntry(c.text)
+                // ("Worn out shoes are bad", "on worn out tires", "wearing worn out shoes", "old and worn out shoes": said of a thing with
+                // no article, at the head of its name — "has worn out shoes" is what one did to them.)
+                let first = word(thing.lowerBound), kind = before.isEmpty ? nil : lexicalClass(i - 1)
+                let object = kind == .verb && !EnglishForms.haveForms.contains(before)
+                let ahead = i > 1 && ["and", "or"].contains(before) && joined(i - 2) ? lexicalClass(i - 2) : nil
+                if own, !Phrases.determiners.contains(first), !Phrases.quantifiers.contains(first), [.noun, .adjective].contains(lexicalClass(thing.lowerBound) ?? .otherWord),
+                   before.isEmpty || object || [.preposition, .adjective].contains(kind ?? .otherWord) || ahead == .adjective || (before == "or" && ahead == .noun) { return false }
+                if own, passive() || (particle == "on" && isPhrase(c.text) && !(i > 0 && joined(i - 1) && EnglishForms.subjects.contains(word(i - 1)))) { return false }
+                if places.contains(.after), phraseDicts.contains(where: { d in forms.dropLast().contains { d.contains($0 + " " + particle) } }) { return true }
+                if own { return false }
+            }
+            guard places == ObjectPlaces.none else { return false }
+            // ("Fell down a flight of stairs", "went down the pub" — "came up trumps" names no place.)
+            // (Nor "came down a notch", "went down a treat".)
+            if ["up", "down"].contains(particle) {
+                return moving && !forms.contains("turn") && Phrases.determiners.contains(word(thing.lowerBound)) && !Phrases.measures.contains(what) && !["peg", "gear", "treat", "storm", "bomb"].contains(what)
+            }
+            // ("Hung about the station", "messing about the garden": there, as with no place said — "came about the flat", "lied about his
+            // house", "hung about her neck" are not.)
+            if particle == "about", !forms.contains("come"), head != "lied", isPlace(Phrases.hungAbout) { return false }
+            // ("On" and "in" whatever the word before them is there: "a long wait in the rain", "well in her exams", "right on
+            // the doorstep". The others after what is done, or a thing — "changes over the years" —, not "all over the
+            // country", "just about everyone", "time off work".)
+            if ["in", "on"].contains(particle) { return true }
+            guard let k = lexicalClass(i) else { return false }
+            // ("Went badly off the rails".)
+            if particle == "off", k == .adverb { return true }
+            guard k == .verb || (k == .noun && particle != "off") else { return false }
+            if ["around", "round"].contains(particle) { return isPlace(Phrases.turnedAround) }
+            return ["off", "over", "by", "through", "about", "along", "across"].contains(particle)
+        }
+        /// English, a thing and the word after it, which says what the thing does: "The bus stopped outside my house", "The
+        /// bee stung my hand", "The bus stops here" are a bus that stops and a bee that stings — no "bus stop", no "bee
+        /// sting", the names of things (the review of e2174df, H03: see `EnglishForms.saysWhatTheThingBeforeDoes`).
+        /// - Parameter filed: the word of the name the sentence's stands for, where a dictionary lists the expression as
+        ///   written for another ("bus stops", which leads to bus stop: "stop"); else the expression's own last word.
+        func subjectAndVerb(_ c: Phrases.Candidate, filed: String? = nil) -> Bool {
+            guard c.span.count == 2, Phrases.joiner(after: c.span.lowerBound, in: tokens, of: ns) == " ",
+                  let base = filed ?? c.text.split(separator: " ").last.map({ $0.lowercased() }) else { return false }
+            let i = c.span.lowerBound, j = c.span.upperBound, around = FormTags.Around(text: text, range: tokens[j].range, language: "en")
+            let thing = Phrases.bare(tokens[i].text).lowercased(), written = Phrases.bare(tokens[j].text).lowercased()
+            let words = c.text.lowercased().split(separator: " ").map(String.init), sameThings = written != base && words.first == thing && EnglishForms.isSeveral(thing)
+            // (Several, and which way they go: "Sparks flew up the chimney" are no sparks between two people.)
+            if sameThings, !Phrases.isPlural(written, of: base), j + 1 < tokens.count, joined(j), Phrases.directions.contains(Phrases.bare(tokens[j + 1].text).lowercased()) { return true }
+            if EnglishForms.saysWhatTheThingBeforeDoes(written, base: base, around: around) {
+                // (What the dictionaries have as a thing alone does nothing: "The smoke detectors in the kitchen run on batteries" — "lives" is no life's
+                // there, but another word's: "The family lives in Paris".)
+                if EnglishForms.verbLikeAPlural[written] == nil, !isVerb(base), isLabelled(base, as: ["noun", "n"]) { return false }
+                // ("The greenhouse gases trap heat", nouns all four to a tagger: what they do may be the word after them, where a dictionary has
+                // their name — not "The bus stops traffic".)
+                if EnglishForms.mayDoTheNext(around, isVerb: isVerb) { return false }
+                // (Unless the two are what is said to happen, "Sparks flew between them" — sparks fly, no name of a thing as police force,
+                // sales force are: "The police forced her to talk" —, or a verb of two words, by a dictionary, of whoever is named before:
+                // "My brother test drove the car", "The police strip searched him".)
+                if sameThings { return isLabelled(c.text.lowercased(), as: ["noun", "n", "nm", "nf", "npl"]) }
+                guard written != base, i > 0, joined(i - 1), [.noun, .pronoun, .personalName, .placeName, .organizationName].contains(lexicalClass(i - 1) ?? .otherWord) else { return true }
+                if isVerb(thing + " " + base) { return false }
+                // (Or of several people, whose name is no first part of another: "Officers pepper sprayed the man" — "The police van stopped".)
+                let who = Phrases.bare(tokens[i - 1].text).lowercased(), several = who == "police" ? i == 1 || !joined(i - 2) : who.hasSuffix("s") && Phrases.namesSomeone(who)
+                return !(several && !EnglishForms.made(base, .s).contains(written) && joined(j) && Phrases.determiners.contains(Phrases.bare(tokens[j + 1].text).lowercased()))
+            }
+            return doneByWhatAnAdjectiveNames(j)
+        }
+        /// A dictionary has the words, apart or with a hyphen, as a verb: "test drive", "double-check".
+        func isVerb(_ words: String) -> Bool { isLabelled(words, as: ["verb", "v", "vt", "vi"]) }
+        func isLabelled(_ words: String, as kinds: Set<String>) -> Bool {
+            [words, words.replacingOccurrences(of: " ", with: "-")].contains { key in
+                phraseDicts.contains { d in
+                    d.contains(key) && d.articles(for: key, accents: .exact).contains { a in
+                        a.anchor == nil && Fold.punctuation(a.headword).lowercased().replacingOccurrences(of: "-", with: " ") == words
+                            && PartOfSpeech.marks(in: a.html).contains { m in
+                                let said = m.raw.lowercased().split(whereSeparator: { !$0.isLetter })
+                                return said.contains { kinds.contains(String($0)) } && !said.contains("phrasal") } } }
+            }
+        }
+        /// English, what an adjective names and the verb after it: "The cold sets in at night" is the cold, and what it does —
+        /// no cold set in the plural, and no set that is in —, where the word and the particle after it are an expression that
+        /// has all it takes there (but "The cold sets in the studio are uncomfortable").
+        /// - Parameter j: the verb.
+        func doneByWhatAnAdjectiveNames(_ j: Int) -> Bool {
+            guard contextLanguage == "en", j >= 2, joined(j), Phrases.joiner(after: j - 1, in: tokens, of: ns) == " ",
+                  Phrases.particles.contains(Phrases.bare(tokens[j + 1].text).lowercased()),
+                  EnglishForms.adjectiveMayNameTheThing(FormTags.Around(text: text, range: tokens[j].range, language: "en")) else { return false }
+            let written = Phrases.bare(tokens[j].text).lowercased(), people = EnglishForms.peopleByAnAdjective.contains(Phrases.bare(tokens[j - 1].text).lowercased())
+            return Phrases.candidates(text: text, tokens: tokens, center: j, lemmas: lemmas, lexicalClass: lexicalClass, personsName: personsName)
+                .contains { x in
+                    guard x.span == j...(j + 1), x.thing == nil, let verb = x.text.split(separator: " ").first.map(String.init) else { return false }
+                    // (One thing does it, or did: "sets", "set" — not "the high turn out", "the best man up there". People do:
+                    // "The dead end up in heaven".)
+                    return (EnglishForms.isThirdPersonOrPast(written, of: verb) || (people && written == verb)) && phraseDicts.contains { $0.contains(x.text) }
+                }
+        }
         /// French, a verb of coming into the world and the "à" after it, where "à" says where or when: "Il est né à Paris",
-        /// "à la maternité", "à cinq heures du matin" are naître — no "naître à", to awaken to a thing, which "né à la
-        /// musique" is (the review of 002d542, G05).
+        /// "à la maternité", "à cinq heures du matin", "à côté de Paris", "à la fin du siècle", "à quelques kilomètres de la
+        /// frontière" are naître — no "naître à", to awaken to a thing, which "né à la musique", "à l’amour", "à une nouvelle
+        /// vie" are (the review of 002d542, G05). Where and when have no list (the review of e2174df, H08): the expression
+        /// is read where the sentence names what one awakens to (`Phrases.awakenings`) before anything says of what, where
+        /// or how — and the verb everywhere else.
         func bornSomewhere(_ c: Phrases.Candidate) -> Bool {
             let i = c.span.lowerBound, j = c.span.upperBound
             guard contextLanguage == "fr", c.length == 2, j == i + 1, joined(j), Phrases.bare(tokens[j].text).lowercased() == "à",
                   ([c.text.split(separator: " ").first.map { $0.lowercased() } ?? ""] + lemmas(i).map { $0.lowercased() })
                     .contains(where: Phrases.birthVerbs.contains) else { return false }
             var t = j + 1
-            while t < tokens.count, t <= j + 3 {
-                let raw = tokens[t].text, w = Phrases.bare(raw).lowercased()
-                if raw.first?.isNumber == true || Phrases.frenchNumerals.contains(w) { return true }
-                // (A name: a town, a country, a feast.)
-                if (WordAt.splitElision(Fold.punctuation(raw)) ?? raw).first?.isUppercase == true { return true }
-                if Phrases.frenchPlacesAndTimes.contains(w) { return true }
-                guard ["la", "le", "les", "l", "l'", "un", "une", "ce", "cet", "cette", "son", "sa", "leur", "mon", "ma", "ton", "ta", "notre",
-                       "votre"].contains(w), joined(t) else { return false }
+            while t < tokens.count, t <= j + 4 {
+                let raw = Fold.punctuation(tokens[t].text), w = Phrases.bare(raw).lowercased()
+                // ("de", "d’", "en", "avec": of what, where, how — what came before was no thing one awakens to.)
+                if raw.lowercased().hasPrefix("d'") || Phrases.frenchLinks.contains(w) { return true }
+                if Phrases.awakenings.contains(w) { return false }
+                guard joined(t) else { return true }
                 t += 1
             }
-            return false
+            return true
         }
         /// The dictionaries have the expression only as another one, of other words than the sentence's (or their bases):
         /// Webster's "take a walk" is its "take a hike". Not "carried out" as "carry out", nor "make up one's mind".
         func filedElsewhere(_ s: [LookupSection], _ c: Phrases.Candidate) -> Bool {
             var own = Set(c.text.split(separator: " ").map { Fold.key(String($0)) })
-            for t in c.span { own.insert(Fold.key(Phrases.bare(tokens[t].text))); for l in lemmas(t) { own.insert(Fold.key(l)) } }
+            for t in c.span {
+                let w = Fold.key(Phrases.bare(tokens[t].text))
+                own.formUnion([w] + lemmas(t).map(Fold.key))
+            }
             let stand: Set<String> = ["one's", "ones", "one", "someone", "somebody", "something", "oneself", "sb", "sth", "someone's"]
             let articles = s.flatMap(\.articles)
             return !articles.isEmpty && articles.allSatisfy { a in
@@ -1814,7 +2897,7 @@ public final class LookupEngine: @unchecked Sendable {
             }
         }
         let candidates = Phrases.candidates(text: text, tokens: tokens, center: k, auxiliary: auxiliary, lemmas: lemmas,
-                                            lexicalClass: contextLanguage == "en" ? lexicalClass : nil)
+                                            lexicalClass: contextLanguage == "en" ? lexicalClass : nil, personsName: personsName)
         var hit: (phrase: String, sections: [LookupSection])?
         var written: String?
         for c in candidates {
@@ -1824,7 +2907,8 @@ public final class LookupEngine: @unchecked Sendable {
             if contextLanguage == "en", c.length == 2, !c.strong, !c.text.contains("-"),
                Phrases.bare(tokens[c.span.lowerBound].text).lowercased() == "to", lexicalClass(c.span.upperBound) == .verb { continue }
             guard phraseDicts.contains(where: { $0.contains(c.text) }) else { continue }
-            if contextLanguage == "en", nounBeforeParticle(c) || cutInsideName(c) || objectOfExpression(c) || verbOfItsOwn(c) || adjunctFollows(c) { continue }
+            if contextLanguage == "en", nounBeforeParticle(c) || cutInsideName(c) || objectOfExpression(c) || verbOfItsOwn(c) || adjunctFollows(c)
+                || amountFollows(c) || outingSomewhere(c) || subjectAndVerb(c) || prepositionOfTheThing(c) { continue }
             if contextLanguage == "fr", bornSomewhere(c) { continue }
             let object = joined(c.span.upperBound) ? lexicalClass(c.span.upperBound + 1) : nil
             // English, a word and a particle after an article or a possessive: the word is a thing there, not what is
@@ -1832,8 +2916,9 @@ public final class LookupEngine: @unchecked Sendable {
             // park", "a break in the clouds", "your turn on the swing" are a run, a break, a turn (but "a day off this
             // week", where the phrase says when).
             let i = c.span.lowerBound, j = c.span.upperBound
+            let done = c.span.count == 2 && doneByWhatAnAdjectiveNames(i)
             let after = contextLanguage == "en" && c.span.count == 2 && Phrases.particles.contains(Phrases.bare(tokens[j].text))
-                && Phrases.joiner(after: i, in: tokens, of: ns) == " " && followsArticle(i)
+                && Phrases.joiner(after: i, in: tokens, of: ns) == " " && followsArticle(i) && !done
             if after, object.map({ [.determiner, .pronoun].contains($0) }) == true,
                !(joined(j + 1) && Phrases.timeWords.contains(Phrases.bare(tokens[j + 2].text))) { continue }
             // (Nor a particle a time is said with, the time right after it: "a walk on Sunday" is no walk-on. F11)
@@ -1852,7 +2937,7 @@ public final class LookupEngine: @unchecked Sendable {
             let stranded = thing && Phrases.wayParticles.contains(Phrases.bare(tokens[j].text).lowercased())
                 && (next == nil || object == .preposition || next == "here" || next == "there")
             // (A verb too where its particle has an object: "Show off your skills" — not "a show off", "my go to person".)
-            let verb = contextLanguage != "en" || (!thing && (lexicalClass(i) == .verb
+            let verb = contextLanguage != "en" || done || (!thing && (lexicalClass(i) == .verb
                 || (c.length == 2 && object.map { [.determiner, .pronoun, .preposition].contains($0) } == true)))
             func found(_ phrase: String) -> [LookupSection] {
                 let all = sections(forPhrase: phrase, in: phraseDicts, language: contextLanguage, verb: verb)
@@ -1883,6 +2968,12 @@ public final class LookupEngine: @unchecked Sendable {
             }
             let s = found(c.text)
             guard !s.isEmpty, !misread(c) else { continue }
+            // (Written as a dictionary lists it for another expression — "bus stops", bus stop's —, the word is the form
+            // it is of that one's: "The bus stops here" is no bus stop either.)
+            if contextLanguage == "en",
+               let entry = s.lazy.flatMap(\.articles).map({ Fold.punctuation($0.headword).lowercased() }).first(where: { $0.contains(" ") }),
+               let word = entry.split(separator: " ").last.map(String.init), word != c.text.split(separator: " ").last.map({ $0.lowercased() }),
+               subjectAndVerb(c, filed: word) { continue }
             // An expression the dictionaries have only as another one, of other words — Webster's "take a walk", which is
             // its "take a hike", to go away —: that one where it ends its clause ("Take a walk!", "He told me to take a
             // walk."); going on — "took a walk in the park", "on Sunday" — the words say what they say (E08). A thing
@@ -2178,6 +3269,47 @@ public final class LookupEngine: @unchecked Sendable {
     /// Chinese typed where a word is looked up: anything with a Chinese character in it ("氢", "X光").
     public static func isChinese(_ query: String) -> Bool { ChineseGloss.hasHan(query) }
 
+    /// Chinese that may be one word — to be found by the entries that give it, selected in a text or typed — rather than
+    /// a sentence to translate: of one piece (nothing between its characters but a name's "·"), a dozen characters at
+    /// most. The marks beside it are not of it ("苹果，", "《苹果》", "苹果！": as "apple," is apple); what ends in a
+    /// question's or an exclamation's and is longer than most words are is a sentence ("你喜欢苹果吗？"). Nil where it is no
+    /// such word.
+    public static func chineseWord(in text: String) -> String? {
+        func isMark(_ c: Character) -> Bool { c.isWhitespace || c.isPunctuation || c.isSymbol }
+        let t = String(text.drop(while: isMark).reversed().drop(while: isMark).reversed())
+        guard isChinese(t), t.count <= 12, !t.contains(where: { $0 != "·" && isMark($0) }),
+              t.count <= 4 || !text.contains(where: { "？！?!".contains($0) }) else { return nil }
+        return t
+    }
+
+    /// Whether a short Chinese text is something said rather than a word: it speaks of someone ("我不知道", "祝你好运"), ends
+    /// as a sentence does ("真的吗", "下雨了") or begins as one ("别担心", "没问题"). An entry may well give it — IDK, break a
+    /// leg, DW —, but what it says is what is wanted of it, where the AI is there to translate it.
+    public static func isRemark(_ chinese: String) -> Bool {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.setLanguage(.simplifiedChinese)
+        let text = simplified(chinese)
+        tokenizer.string = text
+        let words = tokenizer.tokens(for: text.startIndex..<text.endIndex).map { String(text[$0]) }
+        // (One word is a word: "我们", "自我", "酒吧", "为了".)
+        guard words.count > 1, let first = words.first, let last = words.last else { return false }
+        return words.contains(where: remarkPersons.contains) || remarkEndings.contains(last) || remarkOpenings.contains(first)
+    }
+    private static let remarkPersons: Set<String> = ["我", "你", "您", "他", "她", "它", "我们", "你们", "他们", "她们", "它们", "咱", "咱们"]
+    private static let remarkEndings: Set<String> = ["吗", "呢", "吧", "啊", "呀", "啦", "嘛", "哦", "了"]
+    private static let remarkOpenings: Set<String> = ["别", "请", "祝", "没", "太", "真", "就"]
+
+    /// Which of the words found by a Chinese one is opened, where one is — selected in another app, or typed and looked
+    /// up as it is: the first of the language asked for. (`language`: the key's that was pressed, or the one of the words
+    /// read lately, `hint`.)
+    /// - Parameter translated: the AI is there to translate it: a word of another language than the one asked for is
+    ///   opened only where it is not. (Selected, it has no list beside it, as it has when it is typed: "没关系" with the
+    ///   French key opened an English page, never mind.)
+    public static func opened(_ found: [ChineseMatch], language: String?, hint: String? = nil, translated: Bool) -> ChineseMatch? {
+        if let own = found.first(where: { $0.language == language ?? hint }) { return own }
+        return language != nil && translated ? nil : found.first
+    }
+
     /// Chinese as the dictionaries write it: the simplified characters for traditional ones ("蘋果": 苹果).
     public static func simplified(_ text: String) -> String {
         text.applyingTransform(StringTransform(rawValue: "Hant-Hans"), reverse: false) ?? text
@@ -2191,10 +3323,15 @@ public final class LookupEngine: @unchecked Sendable {
     /// itself, or the word's own entry in a dictionary of Chinese words names it ("牛奶 milk") —; a word of the thing,
     /// given with 的 after its name ("dairy": 牛奶的), which follows the name and is not taken for it; and a word only
     /// near it. Which dictionaries are asked: those with an index of their entries' Chinese, for the entries that give
-    /// the word; a dictionary of Chinese words (the system's Oxford), for its own entry of the word — where no entry of
-    /// that language gives the word itself.
+    /// the word; a dictionary of Chinese words (the system's Oxford), for its own entry of the word.
+    ///
+    /// Which name comes first, and the order of the others: `usualFirst`. The same whatever `limit` is: a list of six
+    /// begins as a list of forty.
+    ///
+    /// The marks typed beside a word are not of it ("苹果，", "《苹果》": as "apple," is apple); a sentence is no word for
+    /// losing them (`chineseWord(in:)`).
     public func headwords(forChinese query: String, in dicts: [MotDictionary], limit: Int = 40) -> [ChineseMatch] {
-        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = Self.chineseWord(in: query) ?? query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty else { return [] }
         let plain = Self.simplified(typed)
         typealias Found = (hit: ChineseIndex.Hit, dictionary: String)
@@ -2202,9 +3339,12 @@ public final class LookupEngine: @unchecked Sendable {
         var byLanguage: [String: [Found]] = [:]
         // What a dictionary of Chinese words gives for the word in its own entry of it (the system's Oxford: "牛奶 milk").
         var ownEntries: [String: [Found]] = [:]
+        // (As many of each dictionary's as tell which names two of them agree on, whatever number is asked for: a list of
+        // six and one of forty begin with the same word. Those only near it: as many as are asked for.)
+        let reach = max(limit * 2, 80), nearby = limit * 2
         for d in dicts {
-            var hits = d.headwords(forChinese: typed, limit: limit * 2)
-            if plain != typed { hits += d.headwords(forChinese: plain, limit: limit * 2) }
+            var hits = d.headwords(forChinese: typed, limit: reach, near: nearby)
+            if plain != typed { hits += d.headwords(forChinese: plain, limit: reach, near: nearby) }
             guard !hits.isEmpty else { continue }
             let language = d.languages.first { !$0.hasPrefix("zh") } ?? ""
             if !order.contains(language) { order.append(language) }
@@ -2212,7 +3352,7 @@ public final class LookupEngine: @unchecked Sendable {
             else { byLanguage[language, default: []] += hits.map { ($0, d.id) } }
         }
         // English first, the other languages after it in the order of their dictionaries.
-        let languages = order.filter({ $0 == "en" }) + order.filter({ $0 != "en" })
+        var languages = order.filter({ $0 == "en" }) + order.filter({ $0 != "en" })
         var out: [ChineseMatch] = []
         var seen: [String: Set<String>] = [:]
         func match(_ h: Found, _ language: String, exact: Bool, word: String? = nil) -> ChineseMatch {
@@ -2235,51 +3375,53 @@ public final class LookupEngine: @unchecked Sendable {
         var ofTheThing: [(language: String, found: [ChineseMatch], own: Bool)] = []
         var direct: [String: [ChineseMatch]] = [:]
         for language in languages {
-            var found: [ChineseMatch] = []
-            var named = false
-            // (The words found by the word with 的 after it: words of the thing.)
-            var ofIt = Set<String>()
-            // (As many as `plainerFirst` looks at, where fewer are asked for: the plainer word may stand after those —
-            // 对不起's "I'm sorry" is the seventh, and a quick list shows six.)
-            for h in byLanguage[language] ?? [] where h.hit.direct && found.count < max(limit, 8) {
-                guard seen[language, default: []].insert(Fold.key(h.hit.key)).inserted else { continue }
-                found.append(match(h, language, exact: true))
-                if h.hit.attribute { ofIt.insert(Fold.key(h.hit.key)) } else { named = true }
+            // Each word whose entry gives this one, where its dictionary comes to it first.
+            var entries: [Name] = []
+            var place: [String: Int] = [:]
+            for h in byLanguage[language] ?? [] where h.hit.direct {
+                let key = Fold.key(Fold.punctuation(h.hit.key))
+                guard place[key] == nil else { continue }
+                place[key] = entries.count
+                entries.append(Name(match: match(h, language, exact: true), entry: h.hit, inOtherForm: h.hit.term != typed && h.hit.term != plain))
             }
-            // Some entry gives the word itself: the entries that give it, as they were ("月亮": moon, then lunar).
-            if named {
-                // But a word of the thing does not stand first where one of those entries is the very name the word's own
-                // entry gives it: "社会主义 socialism" — socialism, which gives 社会主义, before "socialist", 社会主义的.
-                // (The adjective's definition said less, or said it first; the dictionary's order knew no better.)
-                if let first = found.first, ofIt.contains(Fold.key(first.word)) {
-                    let names = Set((ownEntries[language] ?? []).map { Fold.key(Fold.punctuation($0.hit.key)) })
-                    if let own = found.firstIndex(where: { names.contains(Fold.key($0.word)) && !ofIt.contains(Fold.key($0.word)) }) {
-                        found.insert(found.remove(at: own), at: 0)
+            // What the word's own entry gives for it, where a dictionary of Chinese words has one, is its name ("milk",
+            // "electric field"). Only a word some dictionary of that language lists — as its entry writes it, or in one
+            // ("fresh water": freshwater, found by 淡水的) —, or, of a phrase none lists, the word it is made with
+            // (`words(within:)`). All of them, however few are asked for: which is the first is told among them all.
+            let theirs = dicts.filter { $0.languages.isEmpty || $0.languages.contains(language) }
+            var names: [Name] = []
+            var known = Set<String>()
+            func listed(_ word: String) -> String? {
+                if let i = place[Fold.key(word)] { return entries[i].match.word }
+                if theirs.contains(where: { $0.contains(word) }) { return word }
+                let letters = Fold.key(word).filter { $0.isLetter || $0.isNumber }
+                return entries.first { Fold.key($0.match.word).filter { $0.isLetter || $0.isNumber } == letters }?.match.word
+            }
+            for h in ownEntries[language] ?? [] {
+                let given = Fold.punctuation(h.hit.key), whole = listed(given)
+                for word in whole.map({ [$0] }) ?? Self.words(within: given).compactMap(listed) where known.insert(Fold.key(word)).inserted {
+                    let own = Name.Own(rank: h.hit.rank, reading: h.hit.reading, within: whole == nil)
+                    if let i = place[Fold.key(word)] {
+                        // (As the entry that gives this word found it: its row says that definition.)
+                        entries[i].own = own
+                        names.append(entries[i])
+                    } else {
+                        names.append(Name(match: match(h, language, exact: true, word: word), own: own))
                     }
                 }
-                direct[language] = Array(plainerFirst(found, in: dicts).prefix(limit))
+            }
+            seen[language, default: []].formUnion(known.union(place.keys))
+            // Some entry gives the word itself: by the names of both, the usual one first.
+            if entries.contains(where: { $0.entry?.attribute == false }) {
+                direct[language] = Array(usualFirst(names + entries.filter { $0.own == nil }, of: plain, in: theirs).prefix(limit))
                 continue
             }
-            found = Array(found.prefix(limit))
-            // None does — "牛奶" is given by "dairy" alone, 牛奶的; "电场" by none —: what the word's own entry gives for it,
-            // where a dictionary of Chinese words has one, is its name ("milk", "electric field"), before the words of
-            // the thing. Only a word some dictionary of that language lists — as its entry writes it, or in one ("fresh
-            // water": freshwater, found by 淡水的).
-            let theirs = dicts.filter { $0.languages.isEmpty || $0.languages.contains(language) }
-            var names: [ChineseMatch] = []
-            for h in ownEntries[language] ?? [] where names.count < limit {
-                let word = Fold.punctuation(h.hit.key), letters = Fold.key(word).filter { $0.isLetter || $0.isNumber }
-                let listed = found.first { Fold.key($0.word) == Fold.key(word) }?.word
-                    ?? (theirs.contains { $0.contains(word) } ? word : nil)
-                    ?? found.first { Fold.key($0.word).filter { $0.isLetter || $0.isNumber } == letters }?.word
-                guard let listed, !names.contains(where: { Fold.key($0.word) == Fold.key(listed) }) else { continue }
-                seen[language, default: []].insert(Fold.key(listed))
-                names.append(match(h, language, exact: true, word: listed))
-            }
+            // None does — "牛奶" is given by "dairy" alone, 牛奶的; "电场" by none —: its names, before the words of the thing.
+            let ofIt = entries.filter { $0.own == nil }.prefix(limit).map(\.match)
             if !names.isEmpty {
-                direct[language] = names + found.filter { f in !names.contains { Fold.key($0.word) == Fold.key(f.word) } }
-            } else if !found.isEmpty {
-                ofTheThing.append((language, found, ownEntries[language] != nil))
+                direct[language] = usualFirst(names, of: plain, in: theirs).prefix(limit) + ofIt
+            } else if !ofIt.isEmpty {
+                ofTheThing.append((language, ofIt, ownEntries[language] != nil))
             }
         }
         // Words of a thing — "sonic": 声速的 — are not what the word means where its own entry says it is a thing, by
@@ -2299,6 +3441,33 @@ public final class LookupEngine: @unchecked Sendable {
         } else {
             for l in ofTheThing { direct[l.language] = plainerFirst(l.found, in: dicts) }
         }
+        // Nothing yet, though its own entry says what it is: by the same word's entry ("冰淇淋 = 冰激凌"), or in a phrase none
+        // lists ("树叶 tree leaf", "全球 whole world"). "模特", "熊猫", "舅舅", "饭馆" opened nothing.
+        for d in dicts where d.kind == .system {
+            let language = d.languages.first { !$0.hasPrefix("zh") } ?? ""
+            guard direct[language, default: []].isEmpty else { continue }
+            let theirs = dicts.filter { $0.languages.isEmpty || $0.languages.contains(language) }
+            func names(_ hits: [ChineseIndex.Hit], one: Bool) -> [Name] {
+                var known = Set<String>()
+                return hits.flatMap { h -> [Name] in
+                    let given = Fold.punctuation(h.key), whole = theirs.contains { $0.contains(given) }
+                    return (whole ? [given] : Self.words(within: given).filter { w in theirs.contains { $0.contains(w) } }).compactMap { word in
+                        // (A noun as its entry has it: "islands", island.)
+                        let word = one ? theirs.lazy.flatMap { $0.articles(for: word, accents: .exact) }.first.map { Fold.punctuation($0.headword) } ?? word : word
+                        guard known.insert(Fold.key(word)).inserted else { return nil }
+                        return Name(match: match((h, d.id), language, exact: true, word: word), own: Name.Own(rank: h.rank, reading: h.reading, within: !whole))
+                    }
+                }
+            }
+            var found = names(d.headwords(forTheSameAs: plain, limit: reach), one: false)
+            if found.isEmpty { found = names(d.nouns(forChinese: plain), one: true) }
+            guard !found.isEmpty else { continue }
+            direct[language] = Array(usualFirst(found, of: plain, in: theirs).prefix(limit))
+            let words = Set(found.map { Fold.key($0.match.word) })
+            seen[language, default: []].formUnion(words)
+            demoted.removeAll { $0.language == direct[language]?.first?.language && words.contains(Fold.key($0.word)) }
+            if !languages.contains(language) { languages.insert(language, at: language == "en" ? 0 : languages.endIndex) }
+        }
         for language in languages { out += direct[language] ?? [] }
         out += demoted
         for language in languages {
@@ -2310,6 +3479,149 @@ public final class LookupEngine: @unchecked Sendable {
             out += found
         }
         return out
+    }
+
+    /// A name a Chinese word is given, with the two that may say so.
+    private struct Name {
+        /// The word's own entry, in a dictionary of Chinese words ("回答": respond).
+        struct Own {
+            /// Which of its senses, and of the entries written so ("打": dǎ, dá), says it.
+            let rank: Int, reading: Int
+            /// The name is only a word of the phrase it says ("be pregnant").
+            let within: Bool
+        }
+        let match: ChineseMatch
+        var own: Own?
+        /// The name's entry, which gives the word ("answer": 回答).
+        var entry: ChineseIndex.Hit?
+        /// It gives it with 的 or 地 after it.
+        var inOtherForm = false
+
+        /// How far down the name stands in the two: a sense counts two, the third as those after it — twice that in its own
+        /// entry, where the name's entry does not give the word ("秧" is a seedling, and "young" of a fish) —; what one does
+        /// not say at all is as far down as it gets. (And a part of a word, "Romano-", is no name.)
+        var depth: Int {
+            var depth = 0
+            if let own {
+                depth += (entry == nil ? 4 : 2) * min(own.rank, 2) + (own.reading > 0 ? 4 : 0) + (own.within ? 2 : 0)
+            } else { depth += 10 }
+            if let entry { depth += 2 * min(entry.rank, 2) + min(entry.after, 1) + (entry.attribute ? 5 : inOtherForm ? 1 : 0) } else { depth += 10 }
+            return depth + (match.word.hasPrefix("-") || match.word.hasSuffix("-") ? 6 : 0)
+        }
+
+        /// Its entry begins with the very word, after no more than so many others.
+        func begins(after others: Int) -> Bool { entry.map { $0.rank == 0 && $0.after <= others } ?? false && !inOtherForm }
+    }
+
+    /// How many of a word's names are weighed one by one, at least.
+    private static let weighed = 8
+
+    /// The names of a Chinese word, the usual one first (the reviews of e2174df, H04, and of 5114d87, C1–C4).
+    ///
+    /// Two kinds of dictionary name it, and neither knows which name is the usual one. The entries that give a word are
+    /// those of its kinds too, and of the less usual words for it: "茶" was Assam tea, "父母" parental, "卖" handle. Its own
+    /// entry begins with an old sense, or with a word one does not say: "丈夫" man, "市场" marketplace, "学" science. So all
+    /// are weighed by the same three things: where in its own entry a name stands, where in the name's entry the word
+    /// stands (`Name.depth`), and how common the name is, as a dictionary marks it (`rarity`) — together, no one of them
+    /// before the others. Then the first of them is looked at again (`better`).
+    ///
+    /// Measured on 1,745 everyday words (`scripts/e2e/zh/first-names.tsv`), the first name is one a good dictionary would
+    /// give for 95 of a hundred; by what both say, in the own entry's order, it was for 85; by the entries alone, 72.
+    ///
+    /// Where it has no entry of its own, of two names the plainer one (`plainerFirst`) — and where nothing marks them either,
+    /// in French, that alone changes the entries' order.
+    private func usualFirst(_ names: [Name], of word: String, in dicts: [MotDictionary]) -> [ChineseMatch] {
+        // (Of two that weigh the same, its own entry's first, each in its order.)
+        let ranked = names.enumerated().map { (name: $0.element, depth: $0.element.depth, place: $0.offset) }.sorted { ($0.depth, $0.place) < ($1.depth, $1.place) }
+        var first: [Weighed] = []
+        for n in ranked {
+            // (As many as could still be the first: "上" has forty names.)
+            if first.count >= Self.weighed, first.count >= 3 * Self.weighed || n.depth > first.map(\.weight).min()! { break }
+            first.append(Weighed(name: n.name, depth: n.depth, rarity: rarity(of: n.name, in: dicts), place: n.place))
+        }
+        let hasItsOwn = names.contains { $0.own != nil }
+        guard hasItsOwn || first.contains(where: { $0.rarity < Self.unmarked }) else { return plainerFirst(names.map(\.match), in: dicts) }
+        first.sort { ($0.weight, $0.place) < ($1.weight, $1.place) }
+        if let i = better(than: first, of: word, in: dicts) { first.insert(first.remove(at: i), at: 0) }
+        let all = (first.map(\.name) + ranked.dropFirst(first.count).map(\.name)).map(\.match)
+        return hasItsOwn ? all : plainerFirst(all, in: dicts)
+    }
+
+    /// A name with what it weighs, the less the likelier: how far down it stands, and how rare it is.
+    private struct Weighed {
+        let name: Name, depth: Int, rarity: Int, place: Int
+        var weight: Int { depth + rarity }
+    }
+
+    /// Which of a word's names, in the order of their weight, is a better first one than the first; nil, none.
+    ///
+    /// The first is asked of the other half of the dictionary of Chinese words, where it has one: "respond" is not 回答
+    /// there, but 答复 — and "answer" is, first of all. A name it does not give the word by, or that nobody marks as common
+    /// ("石油" petroleum), gives way to the next it does give it by, in its first sense, that is commoner: "oil". One no
+    /// commoner does too, where the word's own entry has it, or where it is a common one whose entry begins with the word —
+    /// "去" was leave, "什么" something, "大气" air: go, what, atmosphere —, unless both put the first one first.
+    ///
+    /// Nor is a name whose own entry comes to the word in a later sense the usual one — "进程" course, "核心" nucleus — where
+    /// a much commoner one's begins with it: process, core.
+    private func better(than names: [Weighed], of word: String, in dicts: [MotDictionary]) -> Int? {
+        // (An expression both have, "of course", is what one says, though no dictionary marks it.)
+        guard let lead = names.first, !(lead.name.own != nil && lead.name.entry != nil && lead.name.match.word.contains(" ")) else { return nil }
+        // Its own entry's before the others.
+        let others = names.indices.dropFirst().filter { names[$0].name.own != nil } + names.indices.dropFirst().filter { names[$0].name.own == nil }
+        func said(_ n: Weighed) -> Int? {
+            for d in dicts { if let sense = d.sense(of: n.name.match.word, giving: word) { return sense } }
+            return nil
+        }
+        let commoner = others.filter { names[$0].rarity < lead.rarity || lead.depth > 0 && names[$0].rarity <= Self.common && names[$0].name.begins(after: 0) }
+        let asCommon = others.filter { commoner.contains($0) || names[$0].rarity == lead.rarity && names[$0].name.own != nil }
+        // (Asked only where another could take its place.)
+        if !asCommon.isEmpty {
+            let doubted = said(lead) == nil ? asCommon : lead.rarity >= Self.unmarked ? commoner : []
+            for i in doubted where said(names[i]) == 0 { return i }
+        }
+        guard let entry = lead.name.entry, entry.rank > 0 else { return nil }
+        return others.first { names[$0].rarity <= lead.rarity - 2 && names[$0].name.begins(after: 1) }
+    }
+
+    /// How rare a name is, as a dictionary that marks its commonest words says — 0 the commonest (the Oxford Advanced's
+    /// A1) —: by the definition that gives the Chinese word; a name no entry gives it by, as a word of its own ("glasses"
+    /// as glass is). A name such a dictionary has not marked, `unmarked`; one it has not got at all, one more ("petroleum
+    /// ether").
+    private func rarity(of name: Name, in dicts: [MotDictionary]) -> Int {
+        if name.entry != nil { return given(by: name.match, in: dicts).level.map { $0 - 1 } ?? Self.unmarked }
+        return dicts.lazy.filter { $0.kind != .system && $0.explainsInChinese == true }.map { self.rarity(of: name.match.word, in: $0) }.min() ?? Self.unmarked + 1
+    }
+    private func rarity(of word: String, in d: MotDictionary) -> Int {
+        let key = d.id + "\u{1}" + word
+        if let known = rarities.value(key) { return known }
+        var least = Self.unmarked + 1
+        if d.contains(word) {
+            // (An expression explained in the entry of one of its words is not as common as that word.)
+            let its = d.articles(for: word, accents: .exact).filter { !word.contains(" ") || Fold.key($0.headword) == Fold.key(word) }
+            least = its.compactMap { Gist.level(of: $0) }.min().map { $0 - 1 } ?? Self.unmarked
+        }
+        rarities.set(key, least)
+        return least
+    }
+    private static let unmarked = 5
+    /// The rarest that is still a common word: B1.
+    private static let common = 2
+
+    /// The words a phrase no dictionary lists is made with, that one may: how a thing is ("be pregnant", "be familiar
+    /// with", "feel grateful": pregnant, familiar, grateful), either of two ("mobile/cellular phone"), a thing without its
+    /// article ("the midst").
+    static func words(within phrase: String) -> [String] {
+        var out = [phrase]
+        if let two = phrase.range(of: #"[\p{L}-]+/[\p{L}-]+"#, options: .regularExpression) {
+            out = phrase[two].split(separator: "/").map { phrase.replacingCharacters(in: two, with: $0) }
+        }
+        for p in out {
+            guard let lead = ["be ", "get ", "feel ", "become ", "grow ", "the ", "a ", "an "].first(where: p.hasPrefix) else { continue }
+            let rest = p.dropFirst(lead.count)
+            let tail = [" of", " in", " to", " with", " for", " on", " at", " from", " by", " about"].first(where: rest.hasSuffix)
+            out.append(String(rest.dropLast(tail?.count ?? 0)))
+        }
+        return out.filter { $0 != phrase && !$0.isEmpty }
     }
 
     /// Of the words a Chinese word finds in a language, one that is all another's definition there says — zip's "energy
@@ -2360,42 +3672,43 @@ public final class LookupEngine: @unchecked Sendable {
     /// The definition of the entry found by a Chinese word that gives that word, whole — in a bilingual entry, its own
     /// language too (`Gist.wholeDefinitionTexts`). Kept, the window and the popup asking for the same, until a
     /// dictionary's Chinese is indexed anew (another edition imported in its place: it is found by it only then).
-    func ownDefinition(of match: ChineseMatch, in dicts: [MotDictionary]) -> String? {
+    func ownDefinition(of match: ChineseMatch, in dicts: [MotDictionary]) -> String? { given(by: match, in: dicts).text }
+
+    /// The word whose entry says what a found one means: itself — or, of an expression explained in the entry of one
+    /// of its words ("I'm sorry", in sorry's), that word: what was found in its place when an entry's expressions were
+    /// listed under the entry's own word.
+    func entryWord(of match: ChineseMatch, in dicts: [MotDictionary]) -> String { given(by: match, in: dicts).inside ?? match.word }
+
+    /// What is read of a found word's entry at once, and kept: the definition that gives the Chinese word, the word whose
+    /// entry that is (an expression's), and how common its dictionary marks it, 1 the commonest (`Gist.indexedDefinition`).
+    private struct Given { var text: String?, inside: String?, level: Int? }
+
+    private func given(by match: ChineseMatch, in dicts: [MotDictionary]) -> Given {
         let name = [match.dictionary, match.word, match.term, String(match.sense)].joined(separator: "\u{1}")
-        if let known = owned.value(name) { return known.isEmpty ? nil : known }
-        var found: String?
+        if let known = owned.value(name) { return known }
+        var found = Given()
         if let d = dicts.first(where: { $0.id == match.dictionary }) {
             for a in d.articles(for: match.word, accents: .exact) {
                 if let t = Gist.indexedDefinition(match.sense, of: a, as: match.word, whole: true), ChineseGloss.terms(of: t.text).contains(match.term) {
-                    found = t.text
-                    if Gist.explainsInside(a, match.word) { owned.set(name + "\u{1}in", a.headword) }
+                    found = Given(text: t.text, inside: Gist.explainsInside(a, match.word) ? a.headword : nil, level: t.level)
                     break
                 }
             }
         }
-        owned.set(name, found ?? "")
+        owned.set(name, found)
         return found
     }
+    private let owned = Kept<Given>(), rarities = Kept<Int>()
 
-    /// The word whose entry says what a found one means: itself — or, of an expression explained in the entry of one
-    /// of its words ("I'm sorry", in sorry's), that word: what was found in its place when an entry's expressions were
-    /// listed under the entry's own word. (Read with `ownDefinition`, and kept with it.)
-    func entryWord(of match: ChineseMatch, in dicts: [MotDictionary]) -> String {
-        _ = ownDefinition(of: match, in: dicts)
-        let name = [match.dictionary, match.word, match.term, String(match.sense)].joined(separator: "\u{1}")
-        return owned.value(name + "\u{1}in") ?? match.word
-    }
-    private let owned = Kept()
-
-    /// What `ownDefinition` read, by the match.
-    private final class Kept: @unchecked Sendable {
+    /// What was read of the dictionaries' entries, by what it was read for.
+    private final class Kept<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var known: [String: String] = [:]
-        func value(_ name: String) -> String? { lock.lock(); defer { lock.unlock() }; return known[name] }
-        func set(_ name: String, _ text: String) {
+        private var known: [String: Value] = [:]
+        func value(_ name: String) -> Value? { lock.lock(); defer { lock.unlock() }; return known[name] }
+        func set(_ name: String, _ value: Value) {
             lock.lock(); defer { lock.unlock() }
             if known.count > 4000 { known = [:] }
-            known[name] = text
+            known[name] = value
         }
         func clear() { lock.lock(); known = [:]; lock.unlock() }
     }
@@ -2404,9 +3717,19 @@ public final class LookupEngine: @unchecked Sendable {
     /// part of speech ("bank" found by 银行: "n. 银行"). Where it is what the entry says of an expression it explains
     /// that has no key of its own, after that expression — "carbone" found by 复写纸: "Papier carbone 复写纸", not
     /// "n.m. 复写纸": carbone is no paper.
+    ///
+    /// A name only the word's own entry gives, in a dictionary of Chinese words: what the name's entry in its other half
+    /// says where it gives the word back, if it does — "change" found by 零钱: "n. 零钱", "close" by 近: "adj. 近的".
+    /// (`match.sense` is of the Chinese word's.)
     public func gloss(of match: ChineseMatch, in dicts: [MotDictionary]) -> String? {
         guard let d = dicts.first(where: { $0.id == match.dictionary }) else { return nil }
         for a in d.articles(for: match.word, accents: .exact) {
+            if d.kind == .system {
+                let forms = ["", "的", "地"].map { match.term + $0 }
+                let said = Gist.labelledDefinitionTexts(for: a, as: match.word, max: 400).first { !ChineseGloss.terms(of: $0.text).filter(forms.contains).isEmpty }
+                if let said { return said.label.map { $0 + " " + said.text } ?? said.text }
+                continue
+            }
             if let t = Gist.indexedDefinition(match.sense, of: a, as: match.word), ChineseGloss.terms(of: t.text).contains(match.term) {
                 // (What comes after "◇" is the dictionary's note, in its other language: "苹果树 ◇ Famille des rosacées."
                 // says 苹果树.)
@@ -2417,14 +3740,20 @@ public final class LookupEngine: @unchecked Sendable {
                 return t.label.map { $0 + " " + text } ?? text
             }
         }
-        return nil
+        // (Its entry there is under another form of it: "glasses", glass's.)
+        return d.kind == .system && d.sense(of: match.word, giving: match.term) != nil ? match.term : nil
     }
 
     /// The same, as a list's row says it, in either window: the row for a word found by a Chinese word says that
     /// definition, not what the word's entry says first ("dairy" found by 牛奶: "adj. 牛奶的；…", not "n. 乳制品；…" —
-    /// the quick lookup's rows said that: the review of 24f0deb, B07). Nil: it cannot be read.
+    /// the quick lookup's rows said that: the review of 24f0deb, B07). Nil: it cannot be read — or, of a name only the
+    /// word's own entry gives, the line any row of it has says the word, and more of it: "hungry" found by 饿 is
+    /// "感到饿的；饥饿的；挨饿的", but "change" found by 零钱 not "改变；变化".
     public func rowGloss(of match: ChineseMatch, in dicts: [MotDictionary]) -> String? {
-        gloss(of: match, in: dicts).map { String($0.prefix(60)) }
+        if dicts.first(where: { $0.id == match.dictionary })?.kind == .system,
+           case let scope = glossScope(of: match.word, in: dicts, language: match.language),
+           indexedGloss(of: match.word, in: scope.dicts)?.contains(match.term) == true { return nil }
+        return gloss(of: match, in: dicts).map { String($0.prefix(60)) }
     }
 
     /// The rows under a search field Chinese is typed in: the words found by it — those that give it before those only
@@ -2471,9 +3800,33 @@ public final class LookupEngine: @unchecked Sendable {
     /// What a list's row says beside a word, from the dictionaries' indexes of Chinese alone — no entry is read: the
     /// Chinese of its first senses ("pomme": 苹果；球形心叶；苹果形物体), in the first of `dicts` that gives some. nil:
     /// none there (a word of no dictionary with Chinese; a form the index files under its entry's word).
+    ///
+    /// What an entry with nothing of its own word says of an expression with it (`expressionLine`) is no answer where
+    /// another dictionary says the word itself: the row of "Rome" said "Rome wasn’t built in a day 罗马不是一天建成的" — the
+    /// Oxford Advanced's entry, two sayings —, beside a page whose first entry, the system's, says 罗马 (the review of
+    /// e2174df, H05). The next dictionary's line of the word, then; nil where a dictionary that is not indexed (the
+    /// system's) lists the word — its page is read, the word's own meaning before any expression's (`readGloss`) —; the
+    /// expression's line where nothing else says anything ("amok": "run amok 发狂").
     public func indexedGloss(of word: String, in dicts: [MotDictionary]) -> String? {
-        for d in dicts { if let g = d.chineseLine(of: word), !g.isEmpty { return g } }
-        return nil
+        var expression: String?
+        for d in dicts {
+            guard let g = d.chineseLine(of: word), !g.isEmpty else { continue }
+            if Self.isExpressionLine(g, of: word) { expression = expression ?? g; continue }
+            return g
+        }
+        guard let expression else { return nil }
+        if dicts.contains(where: { $0.kind == .system && $0.languages.contains { $0.hasPrefix("zh") } && $0.lists(word) }) { return nil }
+        return expression
+    }
+
+    /// A row's line that is an expression's (`expressionLine`), not the word's: it begins with the expression as its
+    /// dictionary writes it — some words, this one among them —, before its Chinese. ("n. 罗马", "adj. & adv. 快的" begin
+    /// with what kind of word theirs is.)
+    static func isExpressionLine(_ line: String, of word: String) -> Bool {
+        guard let han = line.firstIndex(where: { $0.unicodeScalars.contains { (0x3400...0x9FFF).contains($0.value) } }) else { return false }
+        let words = line[..<han].split(whereSeparator: { !$0.isLetter && !"'’-".contains($0) })
+        let key = Fold.key(Fold.punctuation(word))
+        return words.count >= 2 && words.contains { Fold.key(Fold.punctuation(String($0))) == key }
     }
 
     /// The word the page a word opens begins with, where that is another word and its entry is the page's answer to
@@ -2706,9 +4059,12 @@ public final class LookupEngine: @unchecked Sendable {
                 if let w = rest.first(where: { $0 == s }) ?? rest.first(where: { $0.lowercased() == l }) ?? rest.first(where: { plain($0) == p }) {
                     order.append(w); continue
                 }
-                // (Written with the ligature where a dictionary has it so: "oeuvrent" is œuvrent.)
-                let ligature = l.contains("oe") ? [l.replacingOccurrences(of: "oe", with: "œ")] : []
-                if let w = (ligature + [l, s]).first(where: { c in dicts.contains { $0.spells(c) } }) { order.append(w) }
+                // (Written with the ligature where a dictionary has it so — in its own spelling: "oeuvrent" is œuvrent,
+                // "coexister" no "cœxister".)
+                let ligature = l.replacingOccurrences(of: "oe", with: "œ")
+                if ligature != l, dicts.contains(where: { d in d.entries(for: ligature, accents: .exact).contains { Fold.punctuation($0.key).lowercased() == ligature } }) {
+                    order.append(ligature)
+                } else if let w = [l, s].first(where: { c in dicts.contains { $0.spells(c) } }) { order.append(w) }
             }
         }
         order += rest

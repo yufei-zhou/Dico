@@ -27,8 +27,9 @@ enum Shell {
     #tabs{padding:9px 0 11px}
     body.window #tabs{padding-top:12px}
     #row1{display:flex;flex-wrap:wrap;align-items:center;gap:2px 9px;min-height:28px}
-    /* (Lines of whole pixels, here and in the row under it: what is under them stands on the screen's grid, the tabs'
-       names in the middle of their tabs whatever is over them.) */
+    /* (Lines of whole pixels, here and in the row under it: at the usual text size what is under them stands on the screen's
+       grid, the tabs' names in the middle of their tabs. A row with words in pills is .7 px taller than one without, and at
+       another text size nothing is whole: `placeWhite`.) */
     #word{font:600 22px/28px ui-serif,"New York","Songti SC",serif;-webkit-user-select:text;overflow-wrap:anywhere;letter-spacing:.005em}
     /* A word too long for its line (large text, a narrow popup) breaks where its language hyphenates it, not anywhere;
        an expression wraps at its spaces. */
@@ -101,8 +102,9 @@ enum Shell {
     body.window #row1:has(#word.misspelt):has(#acts.low)+#row2{margin-top:10.5px}
     #forms span.on,#forms span.on:hover{background:#2b63c6;color:#fff;cursor:default}
     /* (The words of a row on one baseline, their pills at one height: the middle of all its words, taken together, in the
-       pills' — `placeRow`.) */
-    #forms span,#also i{font-style:normal;font-size:12.5px;line-height:15px;color:#2b63c6;cursor:pointer;border-radius:8px;padding:var(--drop,.5px) 6px calc(2.5px - var(--drop,.5px));background:rgba(43,99,198,.08)}
+       pills' — `placeRow`. What a pill is moved by is taken from its margins: the row is as tall whatever its words are, and
+       the tabs and the entry under it stand where they do under any other.) */
+    #forms span,#also i{font-style:normal;font-size:12.5px;line-height:15px;color:#2b63c6;cursor:pointer;border-radius:8px;padding:var(--drop,.5px) 6px calc(2.5px - var(--drop,.5px));margin:calc(.5px - var(--drop,.5px)) 0 calc(var(--drop,.5px) - .5px);background:rgba(43,99,198,.08)}
     #forms span:hover,#also i:hover{background:rgba(43,99,198,.16)}
     #chips{position:relative;display:inline-flex;flex-wrap:wrap;align-items:stretch;gap:8px 18px;max-width:100%;box-sizing:border-box}
     /* The dictionaries of one language: a word of two languages has two runs, each after its language (EN, FR) —
@@ -225,19 +227,17 @@ enum Shell {
     // The header's pronunciation for each language: the one of the dictionary being read is shown.
     let ipas = {};
     \(letters)
-    // To the screen's pixel. (`devicePixelRatio`: with the page's zoom in it.)
-    const grid = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
     const px = v => Math.round(v * 1000) / 1000 + 'px';
     // What stands beside the word, in its middle (a phrase in two lines: between them): the phonetics and the star by
     // their ink, the speaker. The buttons at the end of the row, and the pill of the phrase, are where most words have
     // their middle — between a lowercase word's and a capital's —, whatever the word: they do not move from one word to the
-    // next. And the words in pills in theirs.
+    // next. And the words in pills in theirs (`boxMiddle`).
     function placeRow() {
       const word = $('word'), text = word.textContent, w = word.getBoundingClientRect();
       if (text && w.height) {
         const more = Math.max(0, w.height - parseFloat(getComputedStyle(word).lineHeight)) / 2;
         setPen(getComputedStyle(word));
-        const [low, high] = letterMiddles(), line = grid(baselineOf(word)) + more;
+        const [low, high] = letterMiddles(getComputedStyle(word)), line = grid(baselineOf(word)) + more;
         const mine = line - wordMiddle(text, getComputedStyle(word)), most = line - (low + high) / 2;
         // (The buttons on a line of their own, and whether the phonetics are on one between the word and them: settled first,
         // the room it gives them moves what is placed below.)
@@ -265,10 +265,13 @@ enum Shell {
       const drop = (box, words) => {
         words = words.filter(e => e.textContent);
         if (!words.length || !words[0].getClientRects().length) return;
+        // (Measured where it is before it is moved: the line's own height is rounded with what it was moved by, and the word
+        // went up a pixel and down again each time the window was resized.)
+        box.style.removeProperty('--drop');
         const r = words[0].getBoundingClientRect(), cs = getComputedStyle(words[0]), now = parseFloat(cs.paddingTop) || 0;
         // (Of a pill of one line, however many the first one has.)
         const room = now + (parseFloat(cs.paddingBottom) || 0), under = baselineOf(words[0]) - r.top - now - (parseFloat(cs.lineHeight) + room) / 2;
-        const m = words.reduce((a, e) => a + wordMiddle(e.textContent, getComputedStyle(e)), 0) / words.length;
+        const m = words.reduce((a, e) => a + boxMiddle(e.textContent, getComputedStyle(e)), 0) / words.length;
         box.style.setProperty('--drop', px(Math.min(Math.max(grid(m - under), 0), room)));
       };
       drop($('chip'), [$('chip')]);
@@ -484,12 +487,13 @@ enum Shell {
       if (w) web.href = w.url; else web.removeAttribute('href');
     }
     // (Edge by edge on the tab, on the screen's pixels: by whole points of the page, as `offsetTop` has them, it was a
-    // point low at a small text size.)
+    // point low at a small text size. It is moved from where the line of tabs is drawn, on whole pixels, not from where it is:
+    // under a row with words in pills, 18.7 px tall, its edges were soft and the name half a pixel low in it.)
     function placeWhite(glide) {
       const b = $('lit'), t = $('chips').querySelectorAll('span')[lit];
       if (!b || !t) return;
       const from = $('chips').getBoundingClientRect(), r = t.getBoundingClientRect();
-      const left = grid(r.left) - from.left, top = grid(r.top) - from.top;
+      const left = grid(r.left) - grid(from.left), top = grid(r.top) - grid(from.top);
       if (!glide) b.classList.add('still');
       b.style.transform = 'translate(' + left + 'px,' + top + 'px)';
       b.style.width = grid(r.right) - grid(r.left) + 'px';
@@ -817,7 +821,8 @@ enum Shell {
     // under Larousse, where "pain" and "chat" were read in English); else the voice of the Mac, in that language.
     // (An expression is read by the voice: a recording in its entry is of a word.)
     // The window's AI button: GPT on the word shown (⌘↩ does the same).
-    $('askai').onclick = () => post({type: 'ask'});
+    // (Clicked twice, once asked: the second click of the two is no press on the answer shown.)
+    $('askai').onclick = e => { if (e.detail < 2) post({type: 'ask'}); };
     // (⌘R and the menu's Pronounce run it too: they clicked the speaker, an SVG, which has no click() — nothing was
     // said, and nothing told. The review of 24f0deb, B03.)
     window.motSpeak = () => {
@@ -840,10 +845,16 @@ enum Shell {
     $('back').onclick = () => post({type: 'back'});
     $('word').onclick = () => { if (document.body.classList.contains('popup') && !String(getSelection())) post({type: 'open'}); };
 
-    // The AI card. a = null | {busy, model, term, ipa, meaning, sentence, note, error, wait}
+    // The AI card. a = null | {busy, again, model, term, ipa, meaning, sentence, note, error, wait}
+    let aiHeld = 0;
     function setAI(a) {
       const card = $('ai'), body = $('ai-body');
       const was = aiOn, wasTop = was && card.classList.contains('top');
+      // (The answer shown asked anew: the card keeps the height it has until the new answer is whole. Emptied to the
+      // room of a first answer and grown back, it moved the dictionaries under it up and down. Any other question has
+      // the room of its own answer: what is in the card is the answer to another, the page before's among them.)
+      if (!a || !a.busy || !a.again) aiHeld = 0;
+      else if (body.firstChild) aiHeld = body.getBoundingClientRect().height;
       aiOn = !!a; aiLang = a && a.lang || '';
       card.hidden = !a || (!!aiLang && !!sections[lit] && (sections[lit].lang || '') !== aiLang);
       // (The first dictionary of each page stands under the tabs, or under the card.)
@@ -879,6 +890,13 @@ enum Shell {
       add('note', a.note);
       add('err', a.error);
       if (!body.firstChild) add('wait', a.wait || '');
+      // (The height the answer had, not a first answer's room: a short answer's card did not grow to wait. And the
+      // height of the whole: the room under the text is not the same emptied and filled.)
+      if (a.busy && aiHeld) {
+        const cs = getComputedStyle(body);
+        const inside = cs.boxSizing === 'border-box' ? 0 : parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+        body.style.minHeight = Math.max(0, aiHeld - inside) + 'px';
+      }
     }
     window.ai = function(a) { setAI(a); reportHeightSoon(); };
     window.setStar = function(on) { $('star').hidden = !on; if (on) placeRow(); };
@@ -959,11 +977,13 @@ enum Shell {
 
     /// How a word stands: in the page's own script and in every entry's.
     private static let letters = """
-    // Where the eye takes a word's middle to be, over its baseline, as the app's own lists and fields have it (the rule is
-    // `WordMiddle`'s, in Swift): halfway up to the mean of its letters' tops, each letter's body counting by its width — a
-    // tail, an accent and an i's dot left out —, never under the middle of the lowercase letters nor over the capitals'; a
-    // Chinese character by its square.
+    // Where the middle of a word's letters is, over its baseline: halfway from their foot to the mean of their tops, each
+    // letter's body counting by its width — a tail, an accent and an i's dot left out —, never under the middle of the lowercase
+    // letters nor over the capitals'; a Chinese character by its square. By it goes what stands beside the word: its
+    // phonetics, the speaker, the star.
     const pen = document.createElement('canvas').getContext('2d');
+    // To the screen's pixel. (`devicePixelRatio`: with the page's zoom in it.)
+    const grid = v => Math.round(v * devicePixelRatio) / devicePixelRatio;
     const isHan = c => /[\\u2e80-\\u9fff\\uac00-\\ud7af\\uf900-\\ufaff\\uff00-\\uffef\\u{20000}-\\u{3ffff}]/u.test(c);
     // (In the font of a style: its size, or 0 where the pen cannot take it.)
     function setPen(cs, size) {
@@ -978,43 +998,78 @@ enum Shell {
       const m = pen.measureText('中');
       return (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
     }
-    function letterMiddles() { return [rise('x') / 2, rise('H') / 2, square()]; }
+    // (What is measured of a font while one is on its way is not kept: it may be another's, standing in for it.)
+    const fontsAreIn = () => !document.fonts || document.fonts.status !== 'loading';
+    // How far over its baseline a font's letters stand: on it, but Songti's, a Chinese font's (Larousse's words on a Mac),
+    // .06 of their size over it. (The lowest line of an x drawn large: the pen says 0 of what does not reach the baseline.)
+    const feet = {};
+    function foot(cs) {
+      const k = [cs.fontStyle, cs.fontWeight, cs.fontFamily].join('/');
+      let part = feet[k];
+      if (part === undefined) {
+        const sheet = document.createElement('canvas'), wide = sheet.width = 240, high = sheet.height = 60;
+        const p = sheet.getContext('2d', {willReadFrequently: true});
+        p.font = cs.fontStyle + ' ' + cs.fontWeight + ' 200px ' + cs.fontFamily;
+        p.fillText('x', 20, high);
+        const dots = p.getImageData(0, 0, wide, high).data, row = 4 * wide;
+        let up = 0;
+        while (up < high && !dots.subarray((high - up - 1) * row, (high - up) * row).some((v, i) => i % 4 === 3 && v > 127)) up++;
+        part = up < high ? up / 200 : 0;
+        if (fontsAreIn()) feet[k] = part;
+      }
+      return part * parseFloat(cs.fontSize);
+    }
+    function letterMiddles(cs) { const up = foot(cs); return [(rise('x') + up) / 2, (rise('H') + up) / 2, square()]; }
     // How far a font reaches over and under its baseline, as its lines are laid out. (Asked at a large size: at the text's
     // own the pen gives whole points, half a point off.)
     const reaches = {};
     function reach(cs) {
       const k = [cs.fontStyle, cs.fontVariantCaps, cs.fontWeight, cs.fontFamily].join('/'), size = parseFloat(cs.fontSize);
-      if (!reaches[k]) {
+      let far = reaches[k];
+      if (!far) {
         if (!setPen(cs, '1000px')) return null;
         const m = pen.measureText('x');
-        reaches[k] = [m.fontBoundingBoxAscent / 1000, m.fontBoundingBoxDescent / 1000];
+        far = [m.fontBoundingBoxAscent / 1000, m.fontBoundingBoxDescent / 1000];
+        if (fontsAreIn()) reaches[k] = far;
       }
-      return reaches[k].map(v => v * size);
+      return far.map(v => v * size);
     }
-    function wordMiddle(text, cs) {
+    function wordMiddle(text, cs, accents) {
       setPen(cs);
-      const [low, high, chinese] = letterMiddles();
-      let width = 0, tops = 0, han = false;
+      const [low, high, chinese] = letterMiddles(cs), up = foot(cs), most = 1.07 * rise('H');
+      // (Twice each one's middle, by its width.)
+      let width = 0, all = 0, han = false;
       for (const c of text) {
         const w = Math.max(pen.measureText(c).width, 1);
-        if (isHan(c)) { han = true; width += w; tops += w * 2 * chinese; continue; }
+        if (isHan(c)) { han = true; width += w; all += w * 2 * chinese; continue; }
         if (!/[\\p{L}\\p{N}]/u.test(c)) continue;
-        const b = c.normalize('NFD')[0];
+        const b = accents ? c : c.normalize('NFD')[0];
         width += w;
-        tops += w * Math.min(rise(b === 'i' ? '\\u0131' : b === 'j' ? '\\u0237' : b), 2.14 * high);
+        all += w * (Math.min(rise(b === 'i' ? '\\u0131' : b === 'j' ? '\\u0237' : b), most) + up);
       }
-      return Math.min(Math.max(width ? tops / width / 2 : low, low), han ? Math.max(high, chinese) : high);
+      return Math.min(Math.max(width ? all / width / 2 : low, low), han ? Math.max(high, chinese) : high);
     }
-    // Where the baseline of an element's first line is, down from the page's top edge as it shows. (A mark of no size put
-    // before its text for a moment, and asked where it is: nothing is drawn meanwhile.)
-    function baselineOf(el) {
+    // The middle of a word in a box of its own — a pill, the band of an expression found or of an entry's heading —, as the
+    // app's own fields and lists have it (`WordMiddle.height`, in Swift, which says why): halfway between the middle of its
+    // letters, their accents with them, and that of its outline, a tail counting for 0.7 of its depth. Chinese: its square's.
+    function boxMiddle(text, cs) {
+      const own = wordMiddle(text, cs, true), [low, high] = letterMiddles(cs);
+      if ([...text].some(isHan)) return own;
+      const ink = pen.measureText(text), tail = ink.actualBoundingBoxDescent;
+      return Math.min(Math.max((own + (ink.actualBoundingBoxAscent + (tail > 0 ? -.7 * tail : foot(cs))) / 2) / 2, low), high);
+    }
+    // Where the baseline of an element's first line is, down from the page's top edge as it shows, and the box it has in that
+    // line. (A mark of no size put before its text for a moment, and asked where it is: nothing is drawn meanwhile. The box
+    // at the same moment: with the mark in it the lines can break elsewhere.)
+    function firstLine(el) {
       const mark = document.createElement('span');
       mark.style.cssText = 'display:inline-block;width:0;height:0;margin:0;padding:0;border:0';
       el.prepend(mark);
-      const y = mark.getBoundingClientRect().bottom;
+      const line = {base: mark.getBoundingClientRect().bottom, box: el.getClientRects()[0]};
       mark.remove();
-      return y;
+      return line;
     }
+    const baselineOf = el => firstLine(el).base;
     """
 
     /// Runs in every article iframe: reports its height to the shell, highlights the looked-up
@@ -1054,6 +1109,10 @@ enum Shell {
       // arrived, its text is in the browser's style (larger), and jumps when the stylesheet does arrive. The same
       // for the fonts the style brings. Not for ever: what has not come when the page has loaded, or after 0.3 s,
       // is not waited for.
+      // (Nothing of it is seen while it waits: its frame has no height before the first `report`. So nothing is done to it
+      // to keep it out of sight. Made "hidden", it was hidden still in part as it was measured, where its style lets things
+      // change slowly — Webster's row of tabs, "transition: all .1s" —, and stood a row too high; made transparent, one that
+      // shows itself, by a script of its own, was never seen.)
       let styled = false, loaded = false, over = false, placed = null, fontsAsked = false, noted = false;
       function sheetsIn() {
         let all = true;
@@ -1076,7 +1135,6 @@ enum Shell {
           if (document.fonts && document.fonts.status === 'loading') { fontsLater(); return; }
         }
         styled = true;
-        document.documentElement.style.removeProperty('visibility');
         if (placed) place(placed);
         report();
       }
@@ -1212,8 +1270,8 @@ enum Shell {
           // (The line it begins on and the one it ends on.)
           const head = rs.reduce((a, r) => r.top < a.top ? r : a), tail = rs.reduce((a, r) => r.bottom > a.bottom ? r : a);
           const r = {top: head.top, bottom: tail.bottom};
-          // (Not a text put out of sight to the side, nor one in a colour that is not seen.)
-          if (Math.max(...rs.map(r => r.right)) <= 0 || Math.min(...rs.map(r => r.left)) >= wide) return null;
+          // (Not a text put out of sight, to the side or over the page, nor one in a colour that is not seen.)
+          if (Math.max(...rs.map(r => r.right)) <= 0 || Math.min(...rs.map(r => r.left)) >= wide || r.bottom + sy <= 0) return null;
           if (n.nodeType === 3) {
             const c = getComputedStyle(n.parentElement).color, v = c.slice(c.indexOf('(') + 1, c.indexOf(')')).split(',');
             if (v.length > 3 && parseFloat(v[3]) < .05) return null;
@@ -1230,7 +1288,7 @@ enum Shell {
           return p && p.tagName === 'DETAILS' && !p.open && n.tagName !== 'SUMMARY' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
         }};
         const kinds = NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT;
-        const drawnBox = n => { const q = n.getBoundingClientRect(); return q.width >= 1 && q.height >= 1 && drawn(n, q) ? paint(n, q) : null; };
+        const drawnBox = n => { const q = n.getBoundingClientRect(); return q.width >= 1 && q.height >= 1 && q.bottom + sy > 0 && drawn(n, q) ? paint(n, q) : null; };
         const inline = n => n.nodeType === 3 || n.tagName === 'IMG';
         let w = document.createTreeWalker(b, kinds, shown), n = w.firstChild(), top = Infinity, line = null;
         for (let i = 0; n && i < 1500; i++, n = w.nextNode()) {
@@ -1293,19 +1351,57 @@ enum Shell {
       let lastLines = '';
       // The band of a highlighted expression has as much over the words as under them: an inline box is as tall as its
       // font, whose letters stand low in it. (What is moved is the shadow that rounds the band off, by no more than its
-      // width; an expression in several pieces is one band. Measured in one line: the mark put before its letters stayed at
-      // the end of the line above where the expression begins a line — the band was 3.6 px too high there.)
+      // width, and by whole pixels: else its last line was not drawn in one place of five, its lower corners cut.)
+      // An expression in several pieces ("<b>at</b> all") is one band: moved as one — a word in italics and the next upright
+      // stood a pixel apart — and round at its two ends only.
       function level() {
-        const hits = [...document.querySelectorAll('.mot-hit')], text = hits.map(e => e.textContent).join(' ');
+        const hits = [...document.querySelectorAll('.mot-hit')], text = hits.map(e => e.textContent).join(' '), low = [];
+        const pad = document.querySelector('.mot-pad') || document.body;
+        // (Measured without the room it was given last time. Taken off what was measured with it, that room — not to a 64th
+        // of a pixel what was asked for, in a page zoomed — was 3 px and 4 px in turn, and the entry trembled; and what is
+        // placed by itself, which it does not move, was given more each time.)
+        if (pad.style.paddingTop) pad.style.removeProperty('padding-top');
+        // (Where it stands, in as many lines as it has. Not a text kept out of sight, over the page.)
+        const top = Math.min(...hits.map(e => e.getClientRects()[0]).filter(r => r && r.bottom + window.scrollY > 0).map(r => r.top + window.scrollY));
         for (const e of hits) {
           const cs = getComputedStyle(e), was = e.style.whiteSpace;
           if (!setPen(cs)) continue;
-          const middle = wordMiddle(cased(text, cs), cs);
+          // (In one line: what a link leads to can be a block of several.)
+          const middle = boxMiddle(cased(text, cs), cs);
           e.style.whiteSpace = 'nowrap';
-          const y = baselineOf(e), r = e.getClientRects()[0];
+          const {base, box} = firstLine(e);
           e.style.whiteSpace = was;
-          if (r) e.style.setProperty('--mot-low', Math.round(Math.min(Math.max(y - middle - (r.top + r.bottom) / 2, -2), 2) * 100) / 100 + 'px');
+          if (!box) continue;
+          low.push(Math.min(Math.max(base - middle - (box.top + box.bottom) / 2, -2), 2));
+          // (Drawn as it is, not the darker of it and its ground (`.mot-hit`), on a ground darker than it in red, green or
+          // blue: it was green on the Oxford Advanced's grey boxes, and in a dark one the words went with it. And where the
+          // letters are white: their ground is dark, whatever draws it.)
+          const [red, green, blue] = (cs.color.match(/[\\d.]+/g) || []).map(Number), white = .3 * red + .59 * green + .11 * blue > 160;
+          e.style.mixBlendMode = white || ground(e).some((v, i) => v < [249, 227, 137][i]) ? 'normal' : '';
         }
+        if (!low.length) return;
+        const by = grid(low.reduce((a, b) => a + b) / low.length);
+        hits.forEach((e, i) => {
+          const last = i === hits.length - 1;
+          e.style.setProperty('--mot-low', by + 'px');
+          if (hits.length > 1) e.style.borderRadius = (i ? '0 ' : '3px ') + (last ? '3px 3px ' : '0 0 ') + (i ? '0' : '3px');
+        });
+        // (Nor is it cut by the entry's upper edge, where it is the first thing of it and taller than its line: WordReference's
+        // headings began 3 px over it. The room it is given there is taken from what the page leaves over the entry.)
+        const more = Math.ceil(2 - by - top);
+        if (more > 0) pad.style.setProperty('padding-top', more + 'px', 'important');
+      }
+      // What an element stands on: the grounds of all that hold it, one over the other, on the page's, white. (A picture
+      // among them: black, for all that is known of it.)
+      function ground(e) {
+        const all = [];
+        for (let p = e.parentElement; p; p = p.parentElement) {
+          const cs = getComputedStyle(p), own = cs.backgroundImage === 'none' ? (cs.backgroundColor.match(/[\\d.]+/g) || []).map(Number) : [0, 0, 0];
+          if (own.length < 4) own.push(1);
+          all.push(own);
+          if (own[3] === 1) break;
+        }
+        return all.reduceRight((under, own) => under.map((v, i) => v + (own[i] - v) * own[3]), [255, 255, 255]);
       }
       // A small box beside a headword, or in a band — Larousse's pronunciation and its number, a part of speech — has its
       // middle at the word's, or the band's: on the word's baseline, its smaller text's box hung 1.5 to 3.5 px under them.
@@ -1323,7 +1419,7 @@ enum Shell {
           } else {
             const ps = getComputedStyle(p), line = b.height - parseFloat(ps.paddingTop) - parseFloat(ps.paddingBottom);
             if (line < 1.6 * parseFloat(ps.lineHeight)) to = (b.top + b.bottom) / 2;
-            if (to !== null && !e.matches('.grammar-label')) { if (setPen(cs)) at = baselineOf(e) - wordMiddle(cased(e.textContent, cs), cs); else to = null; }
+            if (to !== null && !e.matches('.grammar-label')) { if (setPen(cs)) at = baselineOf(e) - boxMiddle(cased(e.textContent, cs), cs); else to = null; }
           }
           // (Nothing to be level with — the band went on to a second line, in a window made narrow —: back where it was.)
           const was = parseFloat(e.style.top) || 0, by = to === null ? 0 : to - at + was;
@@ -1407,6 +1503,15 @@ enum Shell {
         // "up" and what follows it, which begins with "stop".)
         const blocks = 'address,article,aside,blockquote,caption,center,dd,details,div,dl,dt,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,li,main,nav,ol,p,pre,section,summary,table,tbody,td,tfoot,th,thead,tr,ul';
         let block = null;
+        // (What stands in a grid, or in a row laid out as one, is a block whatever it is, where the dictionary's style is in by
+        // now: Webster's links "on the turn" and "out of turn", side by side, made one "turn out", the space between them marked
+        // too — a cell of its own.)
+        const rows = new Map(), row = p => { if (!rows.has(p)) rows.set(p, /flex|grid/.test(getComputedStyle(p).display)); return rows.get(p); };
+        const blockOf = n => {
+          let p = n.parentElement;
+          while (p && p !== document.body && !p.matches(blocks) && !(p.parentElement && row(p.parentElement))) p = p.parentElement;
+          return p || document.body;
+        };
         const apart = (n, own) => {
           if (own !== block) return true;
           let p = n;
@@ -1415,7 +1520,7 @@ enum Shell {
         };
         const nodes = []; let text = '';
         for (let n = walker.nextNode(); n && text.length < 400000; n = walker.nextNode()) {
-          const own = n.parentElement && n.parentElement.closest(blocks) || document.body;
+          const own = blockOf(n);
           if (nodes.length && apart(n, own)) text += '\\n';
           block = own;
           const t = fold(n.nodeValue).replace(/\\s/g, ' ');
@@ -1450,7 +1555,6 @@ enum Shell {
           }
           if (at < 0) continue;
           const end = at + q.length;
-          const range = document.createRange();
           let a = null, b = null;
           for (const item of nodes) {
             const len = item.node.nodeValue.length;
@@ -1459,10 +1563,23 @@ enum Shell {
           }
           if (!a || !b) continue;
           try {
-            range.setStart(a[0], a[1]); range.setEnd(b[0], b[1]);
-            const m = document.createElement('span');
-            m.className = 'mot-hit';
-            if (a[0] === b[0]) { range.surroundContents(m); mark(m); }
+            // (Its words in an element of their own, placed, and so drawn after all of the band: in a heading of two low
+            // lines the second one's lay over the tails of the first. The letters it stands against, from the space before
+            // them, the same: where it is drawn as it is — `level` —, it hid the apostrophe of Larousse's "s'abandonner à".)
+            const placed = (n, from, to) => {
+              // (The text they are a part of stays one: Larousse lays some of its headings out as a row, and each piece was a
+              // column there, "Çà / et / là" on three lines. Its style is not in yet: whatever the text stands in.)
+              if ((from > 0 || to < n.data.length) && n.parentNode.localName !== 'mot-text') { const whole = document.createElement('mot-text'); n.replaceWith(whole); whole.append(n); }
+              const words = document.createElement('mot-words'), r = document.createRange();
+              words.style.position = 'relative'; r.setStart(n, from); r.setEnd(n, to); r.surroundContents(words);
+              return words;
+            };
+            const band = (n, from, to) => {
+              const words = placed(n, from, to), m = document.createElement('span');
+              m.className = 'mot-hit'; words.replaceWith(m); m.append(words);
+              return m;
+            };
+            if (a[0] === b[0]) mark(band(a[0], a[1], b[1]));
             else {
               // Spans several nodes: highlight the pieces.
               const parts = [];
@@ -1471,13 +1588,12 @@ enum Shell {
                 if (s < e2) parts.push([item.node, s - item.start, e2 - item.start]);
               }
               let first = null;
-              for (const [node, s, e2] of parts) {
-                const r = document.createRange(); r.setStart(node, s); r.setEnd(node, e2);
-                const w = document.createElement('span'); w.className = 'mot-hit'; r.surroundContents(w);
-                if (!first) first = w;
-              }
+              for (const part of parts) { const w = band(...part); if (!first) first = w; }
               if (first) mark(first);
             }
+            let left = at;
+            while (left > 0 && text[left - 1].trim()) left--;
+            if (left < at) { const {node, start} = holding(at - 1); placed(node, Math.max(left - start, 0), at - start); }
             return true;
           } catch (_) {}
         }
@@ -1608,8 +1724,6 @@ enum Shell {
       window.addEventListener('load', function() { loaded = true; findScrollers(); style(); report(); });
       setTimeout(function() { over = true; style(); }, 300);
       style();
-      // (Where the page is already on screen — the dictionary window — the entry is not drawn until then either.)
-      if (!styled) document.documentElement.style.setProperty('visibility', 'hidden');
     })();
     """
 }

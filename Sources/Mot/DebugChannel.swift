@@ -423,6 +423,7 @@ final class DebugChannel {
                                  "asked": app.panel?.debugImportAsked ?? [], "keptOnce": app.panel?.debugKeptOnce ?? [],
                                  "unknown": app.panel?.debugUnknown ?? [],
                                  "unread": app.panel?.debugUnread ?? [],
+                                 "wordless": app.panel?.debugWordless ?? 0,
                                  "time": Date().timeIntervalSince1970])
         case "importlayout": // importlayout lines|columns[,lines|columns…]|ask — how the next imports read a text file that
                              // could be either (each file asked about takes the next answer; the last stays)
@@ -633,7 +634,7 @@ final class DebugChannel {
                                   "active": NSApp.isActive, "runningActive": NSRunningApplication.current.isActive,
                                   "popupKey": app.popup.panel.isKeyWindow, "lit": app.iconLit, "session": app.debugIconSession, "givenBack": debugSessionEnds,
                                   "highlighted": app.statusItem?.button?.isHighlighted ?? false, "time": Date().timeIntervalSince1970])
-        case "panelkey", "settingskey", "popupkey":  // panelkey <keycode> <char> [cmd opt shift caps …] — a key pressed in that window
+        case "panelkey", "settingskey", "popupkey":  // panelkey <keycode> <char> [cmd opt shift caps repeat …] — a key pressed in that window
             // …as macOS hands it over: through the app's event queue (the window is not focused for it).
             let a = parts.count > 1 ? parts[1].split(separator: " ").map(String.init) : []
             let w: NSWindow? = parts[0] == "panelkey" ? app.panel?.panel
@@ -646,7 +647,7 @@ final class DebugChannel {
             if a.contains("caps") { m.insert(.capsLock) }
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: m, timestamp: ProcessInfo.processInfo.systemUptime,
                                            windowNumber: w.windowNumber, context: nil, characters: a[1],
-                                           charactersIgnoringModifiers: a[1], isARepeat: false, keyCode: code) else { return }
+                                           charactersIgnoringModifiers: a[1], isARepeat: a.contains("repeat"), keyCode: code) else { return }
             NSApp.postEvent(e, atStart: false)
         case "panelselect": // panelselect <location> <length> — a selection in the search field
             let n = (parts.count > 1 ? parts[1] : "").split(separator: " ").compactMap { Int($0) }

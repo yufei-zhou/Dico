@@ -158,6 +158,11 @@ public final class DictionarySchemeHandler: NSObject, WKURLSchemeHandler {
     /// dictionary) has its animations stopped by WebKit at their first frame — Webster's 0.2 s fade-in stayed at an
     /// opacity of 0.014, its text all but invisible, even once scrolled to.
     ///
+    /// The band of an expression found (`hit`) lies under the letters beside it too: over them, as wide as it is, it covered
+    /// part of the "t" in "<b>at</b> all" and of the apostrophe in "qu'au moins". (On a ground as light as it is: `level` in
+    /// `Shell.frameScript`, which also gives an entry room for the band of its first line — at once, though a dictionary have
+    /// everything glide: measured on its way, it would be given anew.)
+    ///
     /// The `fdig` rules set right what stands off centre, or cut, in Webster's own style (measured on its pages):
     /// the signs in its buttons and pronunciation pills; the senses' numbers, 2 px above their line, and those of two
     /// digits cut off by the edge of the body, which now reaches 8 px further out; a section's name at the right
@@ -170,15 +175,15 @@ public final class DictionarySchemeHandler: NSObject, WKURLSchemeHandler {
     html,body{margin:0;padding:0;background:transparent}
     body{font:15px/1.6 -apple-system,"PingFang SC",sans-serif;color:#1d1d1f;overflow:hidden;overflow-wrap:anywhere;-webkit-text-size-adjust:none}
     img{max-width:100%}
-    .mot-pad{padding:0 20px 10px;display:flow-root}
-    .mot-hit{background:#ffe98f;border-radius:3px;color:inherit;box-shadow:0 var(--mot-low,0px) 0 2px #ffe98f}
+    .mot-pad{padding:0 20px 10px;display:flow-root;transition:none!important}
+    .mot-hit{background:#ffe98f;color:inherit;\(hit)}
     ::selection{background:rgba(74,111,165,.22)}
     .hkoup-script-controls,.ai-btn-wrapper,.ai-translate-btn{display:none!important}
     .fdig-header>.fdig-prev{order:-1}
     .fdig-header>.fdig-start-btn{padding-bottom:2.4px!important}
     .fdig-header>.fdig-prev,.fdig-header>.fdig-next{padding-top:1px!important}
-    .fdig-root a.play-pron-v2.play-pron-v2.play-pron-v2{padding:.1px 4px 1.9px!important}
-    .fdig-root a.play-pron-v2.play-pron-v2.play-pron-v2 img{vertical-align:-2.9px!important}
+    .fdig-root a.play-pron-v2.play-pron-v2.play-pron-v2{padding:.6px 4px 1.4px!important}
+    .fdig-root a.play-pron-v2.play-pron-v2.play-pron-v2 img{vertical-align:-2.4px!important}
     .fdig-root .fdig-body{margin-left:-8px!important;padding-left:8px!important;width:calc(100% + 8px)!important}
     .fdig-root div.vg-sseq-entry-item-label{top:2.2px!important}
     .fdig-root .fdig-cnt:has(>.entry-word-section-container){padding-top:5px!important}
@@ -235,12 +240,16 @@ public final class DictionarySchemeHandler: NSObject, WKURLSchemeHandler {
     ul.m-en{margin-top:6px;font-size:13px;line-height:1.5;color:#6e6e73}
     """
 
+    /// (The darker of the band and what is there already is drawn: the letters. The second shadow, not to be seen, makes the
+    /// element's layer larger than the band: WebKit cut the band's last line off, and its lower corners, one time in three.)
+    private static let hit = "border-radius:3px;box-shadow:0 var(--mot-low,0px) 0 2px #ffe98f,0 0 0 6px transparent;mix-blend-mode:darken"
+
     /// Added to Apple's own stylesheet (which stays in charge of the entry's typography).
     static func systemCSS(hideHeadword: Bool) -> String {
         """
         html,body{background:transparent!important}
         body{margin:0!important;padding:0 20px 10px!important;font-size:15px!important;line-height:1.5!important;color:#1d1d1f!important;overflow:hidden;overflow-wrap:anywhere;-webkit-text-size-adjust:none}
-        .mot-hit{background:#ffe98f!important;border-radius:3px;box-shadow:0 var(--mot-low,0px) 0 2px #ffe98f}
+        .mot-hit{background:#ffe98f!important;\(hit)}
         ::selection{background:rgba(74,111,165,.22)}
         .feature-title>.gp{position:relative;top:-.12em}
         \(hideHeadword ? ".entry>.hg>.hw,.entry>.hwg>.hw,.entry>.hg>.gp.ty_hom,.entry>.hwg>.gp.ty_hom{display:none!important}" : "")

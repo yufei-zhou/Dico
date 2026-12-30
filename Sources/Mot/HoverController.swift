@@ -1023,15 +1023,16 @@ final class HoverController {
                                          language: language), ask: true)
     }
 
-    /// The Chinese word typed in the popup whose page says the indexes are being made.
-    private var awaitingChinese: String?
+    /// The Chinese word whose page in the popup says the indexes are being made, and the language it was asked in (nil:
+    /// none said).
+    private var awaitingChinese: (text: String, language: String?)?
 
     /// An index of a dictionary's Chinese was made: the word that waited for it is looked up again.
     private func chineseIndexesChanged() {
-        guard let text = awaitingChinese else { return }
-        guard popup.isVisible, popup.result?.sections.isEmpty == true, popup.result?.query == text else { awaitingChinese = nil; return }
+        guard let (text, language) = awaitingChinese else { return }
+        guard popup.isVisible || popup.isPending, let shown = popup.latestResult, shown.sections.isEmpty, shown.query == text else { awaitingChinese = nil; return }
         currentKey = nil
-        searchTyped(text)
+        searchTyped(text, language: language)
     }
 
     /// An answer asked for by hand with no key stored.
@@ -1051,17 +1052,30 @@ final class HoverController {
         if let c = currentCapture, showsPresented, c.word != nil, !shown.sections.isEmpty,
            Sentence.wordCount(Sentence.around(c.text, offset: c.offset)) >= 3 {
             askInContext(Context(point: pointer(), dicts: library.popupDictionaries, force: true, fresh: false, tag: press, inPlace: true,
-                                 language: nil), read: c)
+                                 language: nil), read: c, named: true)
             return
         }
-        // (A misspelt word: the word as written, not the guess shown for it — what GPT says about it stays over each guess.)
-        let text = shown.asWritten ?? (shown.query.isEmpty ? shown.headword : shown.query)
-        guard AI.isAskable(text) else { NSSound.beep(); return }
+        // (A page with no entry: where its card stands. Of a word of two languages, the page read's: "pain" on the French
+        // page is bread.)
+        let card = shown.sections.isEmpty ? assistant.question(in: popup.article) : nil
+        assistant.ask(Self.question(from: shown, card: card, language: popup.article.askedLanguage), in: popup.article, top: card == nil, named: true)
+    }
+
+    /// What ⌘↩ asks from a page that was not read in a sentence.
+    /// - Parameters:
+    ///   - card: what the card of a page with no entry is about, if it has one: nothing else is there to ask about, and it
+    ///     is that question once more — with the sentence the word was read in. (Asked without it, it was another question,
+    ///     and the answer that was not right came back the next time the word was read there.)
+    ///   - language: the one the page is read in.
+    static func question(from shown: LookupResult, card: AI.Task?, language: String?) -> AI.Task {
+        if shown.sections.isEmpty, let card { return card }
+        // (A misspelt word: the word as written, not the guess shown for it — what GPT says about it stays over each guess.
+        // An entry found by Chinese: the Chinese, not the word the dictionaries put first for it.)
+        let text = ArticleView.askSubject(of: shown)
         // (An expression the dictionaries have — "look forward to" — is explained as a word is, not translated as a sentence.)
         let words = Sentence.wordCount(text)
         let single = (words <= 1 || (!shown.sections.isEmpty && words <= 6)) && !WordAt.isCJK(text)
-        // (Of a word of two languages, the page read's: "pain" on the French page is bread.)
-        assistant.ask(single ? .word(text, sentence: nil, language: popup.article.askedLanguage) : .translate(text), in: popup.article, top: true)
+        return single ? .word(text, sentence: nil, language: language) : .translate(text)
     }
 
     // MARK: Tests
@@ -1116,22 +1130,36 @@ final class HoverController {
         let said = context.language
         let hint = said == nil ? recentLanguage : nil
         let library = self.library
+        let typed = bundleID == "popup"
+        // (Selected in another app, what is not found here is translated.)
+        let translated = !typed && assistant?.isConfigured == true
         awaitingChinese = nil
         queue.async {
             let t0 = Date()
             var result = engine.lookup(selection: text, in: dicts, hint: hint, language: said)
             // Chinese typed in the popup's search field: the word whose entry gives it, as the window finds it — of the
             // language the popup was called for, where there is one. (It went to the AI, or was "not in your
-            // dictionaries", though the window found it.)
+            // dictionaries", though the window found it.) A Chinese word selected in another app too: typed, "苹果"
+            // opened "apple"; selected, it opened nothing without a key, and with one it was sent to be translated — a
+            // request, and paid for, for what the dictionaries here answer (the review of e2174df, H15). A sentence
+            // selected is no word: it is translated as before, the shortest too ("我不知道" opened IDK).
             var byChinese = false
             var making = false
-            if result == nil, bundleID == "popup", LookupEngine.isChinese(text) {
-                let found = engine.headwords(forChinese: text, in: dicts, limit: 6).filter(\.exact)
-                if let m = found.first(where: { $0.language == (said ?? hint) }) ?? found.first {
+            if result == nil, LookupEngine.isChinese(text), let word = LookupEngine.chineseWord(in: text) ?? (typed ? text : nil),
+               !(translated && LookupEngine.isRemark(word)) {
+                let unmade = library.isMakingChineseIndexes
+                let found = engine.headwords(forChinese: word, in: dicts, limit: 6).filter(\.exact)
+                // (While the indexes are being made, a word of the key's language may still come: another language's is not
+                // opened in its place. "苹果" with the French key, the English index made first, opened apple.)
+                if let m = LookupEngine.opened(found, language: said, hint: hint, translated: translated || unmade) {
                     result = engine.lookup(selection: m.word, in: dicts, hint: m.language, language: m.language)
                     byChinese = result != nil
+                    // (What ⌘↩ on its page asks about: what was selected, or typed and asked about at once. Typed and
+                    // looked up, it gave its place in the field to the word found: its page is about that word.)
+                    if ask || !typed { result?.byChinese = typed ? text : word }
                 }
-                making = result == nil && library.isMakingChineseIndexes
+                // (With the AI there, what no index has yet is translated now, not waited for.)
+                making = result == nil && !translated && unmade
             }
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
@@ -1202,11 +1230,16 @@ final class HoverController {
                     // them. The popup says so, and looks it up again when an index is there. (Asked for by name — ⌘↩ —,
                     // the AI answers now.)
                     if making, !ask {
+                        // (Made since it was looked up: the news of that came before this page was there to hear it.)
+                        guard library.isMakingChineseIndexes else {
+                            self.lookupSelection(raw, bounds: bounds, bundleID: bundleID, context: context, placedBy: placedBy)
+                            return
+                        }
                         trace["result"] = "preparing"
                         self.finish(trace: trace)
                         self.display(LookupResult(query: text, headword: text, sections: [], language: said ?? self.pressLanguage),
                                      anchor: anchor, key: key, capture: nil, context: context, empty: PanelController.preparingChinese)
-                        self.awaitingChinese = text
+                        self.awaitingChinese = (text, said)
                         return
                     }
                     // No dictionary has it: GPT explains a single word and translates anything longer; without a key, the popup
@@ -1335,7 +1368,9 @@ final class HoverController {
     /// The trigger key pressed again on the word the popup shows (or on an empty part of the
     /// popup): a card above the dictionaries says what the word means in its sentence.
     /// - Parameter read: the word as this key press read it (the picture of the screen that is kept is this press's).
-    private func askInContext(_ context: Context, read: CapturedText? = nil) {
+    /// - Parameter named: asked for by the AI's own key or button (`Assistant.ask`): pressed again on the answer shown,
+    ///   it asks anew. The trigger key pressed again does not — it is the key that looks words up.
+    private func askInContext(_ context: Context, read: CapturedText? = nil, named: Bool = false) {
         guard let assistant, assistant.isConfigured, let c = read ?? currentCapture, let word = c.word,
               let shown = popup.result, !shown.sections.isEmpty, showsPresented else { return }
         // (Its lines are read while the key's delay runs.)
@@ -1359,7 +1394,7 @@ final class HoverController {
                 if held { self.popup.article.showAI(nil) }
                 return
             }
-            assistant.ask(.context(target, sentence: c.sentenceAsked), in: self.popup.article, top: true)
+            assistant.ask(.context(target, sentence: c.sentenceAsked), in: self.popup.article, top: true, named: named)
         }
         let whenRead = { [weak self] (then: @escaping @MainActor () -> Void) in
             if lines != nil { then(); return }

@@ -175,6 +175,9 @@ public struct AICard: Equatable, Sendable {
     public var top = false
     /// Lines of text to hold room for while the answer streams in (the card is exact once it is complete).
     public var reserve = 0.0
+    /// The answer the card shows, asked anew: it keeps the height it has until the new one is whole, rather than a first
+    /// answer's room.
+    public var again = false
     /// The language of the page it was asked from ("" for any): a word of two languages has a page for each, and the
     /// card is shown on its own only.
     public var language = ""
@@ -233,9 +236,9 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
     /// (Answers kept from before, asked with no language, are not given for a word whose language is known: it is asked
     /// once more.)
     public var askedLanguage: String? { current.flatMap { Self.askedLanguage(of: $0, lit: litLanguage) } }
-    /// What the AI is asked about from a page (its button, ⌘↩): a misspelt word as written; else what was looked up,
-    /// or the headword.
-    public static func askSubject(of r: LookupResult) -> String { r.asWritten ?? (r.query.isEmpty ? r.headword : r.query) }
+    /// What the AI is asked about from a page (its button, ⌘↩): a misspelt word as written; the Chinese an entry was
+    /// found by; else what was looked up, or the headword.
+    public static func askSubject(of r: LookupResult) -> String { r.asWritten ?? r.byChinese ?? (r.query.isEmpty ? r.headword : r.query) }
 
     /// What the dictionary window's ⌘↩ and its "Ask AI" button ask about — one answer for both. (The button asked about
     /// the entry the list lit by itself — zip for "能量", couloir for "公交车" — while ⌘↩, which it names, asked about what
@@ -628,8 +631,13 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
         // ("l'école" read is école: nothing to say; nor "d'aujourd'hui", aujourd'hui.)
         guard Fold.key(word) != Fold.key(r.headword), Fold.key(WordAt.splitElision(r.query) ?? "") != Fold.key(r.headword) else { return nil }
         // A learner's past of an irregular verb: what it stands for, and what that is ("catched" → caught · past tense of
-        // catch) — not that it is the past tense (E12).
-        if r.formTags.isEmpty, !r.standardForms.isEmpty {
+        // catch) — not that it is the past tense (E12). A regular form with its ending put on as English does not
+        // likewise ("studyed" → studied, "stoped" → stopped) — where the spelling alone says so. Where it took the
+        // analysis to say ("occured": the stress doubles the r), the Mac's spelling is asked as well, and a word it knows
+        // is "a form of" the title and nothing more: the analysis has its slips (it has no "kidnaped", nor "focussed").
+        if r.formTags.isEmpty, !r.standardForms.isEmpty,
+           FormTags.learnersPast(of: word) != nil || FormTags.spellingRefutes(word, base: r.headword)
+            || !Spelling.knows(word, in: ["en"]) {
             let note = GrammarNote.note(r.standardTags, language: r.language).map { "\($0) of \(r.headword)" } ?? ""
             return ["word": word, "instead": r.standardForms.joined(separator: ", "), "note": note]
         }
@@ -840,10 +848,10 @@ public final class ArticleView: NSObject, WKNavigationDelegate, WKScriptMessageH
         run("window.setStar && setStar(\(on))")
     }
 
-    private static func payload(_ card: AICard) -> [String: Any] {
+    static func payload(_ card: AICard) -> [String: Any] {
         ["busy": card.busy, "service": card.service, "model": card.model, "term": card.term, "ipa": card.ipa,
          "meaning": card.meaning, "sentence": card.sentence, "note": card.note,
-         "error": card.error, "wait": card.wait, "top": card.top, "reserve": card.reserve,
+         "error": card.error, "wait": card.wait, "top": card.top, "reserve": card.reserve, "again": card.again,
          "meaningLabel": card.meaningLabel, "sentenceLabel": card.sentenceLabel, "lang": card.language]
     }
 

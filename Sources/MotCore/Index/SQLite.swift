@@ -47,13 +47,17 @@ final class SQLiteDB {
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw SQLiteError(message: String(cString: sqlite3_errmsg(handle)) + " in: \(sql)")
         }
-        return SQLiteStatement(stmt)
+        return SQLiteStatement(stmt, of: self)
     }
 }
 
 final class SQLiteStatement {
     private let stmt: OpaquePointer
-    init(_ stmt: OpaquePointer) { self.stmt = stmt }
+    /// The connection it was prepared on, which stays open as long as it does. An index lets go of its connection
+    /// first and of its statements after: closed under them, the system's SQLite put the close off and wrote an
+    /// error in the log for the close and one more for each statement let go after it (a hundred lines at each start).
+    private let db: SQLiteDB
+    init(_ stmt: OpaquePointer, of db: SQLiteDB) { self.stmt = stmt; self.db = db }
     deinit { sqlite3_finalize(stmt) }
 
     func reset() { sqlite3_reset(stmt); sqlite3_clear_bindings(stmt) }

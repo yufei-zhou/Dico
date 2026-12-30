@@ -19,16 +19,23 @@ intact() { [ -x "$1/Contents/MacOS/$NAME" ] && codesign --verify --deep --strict
 whole() { [ -x "$1/Contents/MacOS/$NAME" ] && codesign --verify --deep --strict -R="$REQUIREMENT" "$1" 2>/dev/null; }
 
 tmp="" stage="" old="" reopen="" TARGET=""
+# Puts the Dico that the swap had put aside back in its place: true if it is there again (or none was aside).
+restore() {
+  [ -n "$old" ] && [ -d "$old" ] || return 0
+  rm -rf "$TARGET" 2>/dev/null || true
+  [ ! -e "$TARGET" ] && mv "$old" "$TARGET" 2>/dev/null
+}
+# What to say of a Dico that could not be put back: where it is, whole, and how it gets back.
+aside() { echo "没能把原来的 Dico 放回去。它完整地保存在隐藏文件夹 ${1}，再运行一次这条命令会先把它放回原位，也可以手动把它改名为 ${NAME}.app。"; }
 # Whatever stops the script — an error, ⌃C, the Terminal closed —, the Dico that was there is there: back from where
 # the swap had put it, if the swap was not finished, and open again if this run had quit it; and nothing of this run
-# is left beside it.
+# is left beside it. Where it cannot be put back, it stays where the swap had put it, and the script says where.
 cleanup() {
   if [ -n "$old" ] && [ -d "$old" ]; then
     if whole "$TARGET"; then
       rm -rf "$old"
-    else
-      rm -rf "$TARGET"
-      mv "$old" "$TARGET" 2>/dev/null || true
+    elif ! restore; then
+      aside "$old" >&2
     fi
   fi
   [ -z "$stage" ] || rm -rf "$stage"
@@ -57,14 +64,19 @@ main() {
   trap 'exit 130' INT TERM HUP
 
   # What an earlier run left when it was cut off in the middle of its swap (the Mac switched off, the Terminal
-  # closed): the Dico it had put aside goes back, before anything needs the network, and its unfinished copy goes
-  # away. (Not what another run of this script, still at work, has there.)
+  # closed), or when it could not put the old Dico back: the Dico it had put aside goes back, before anything needs
+  # the network, and its unfinished copy goes away. It goes back where no Dico is, and where the one that is there
+  # cannot be started (a new version that came out damaged): what is aside is removed only once a Dico that works is
+  # in place. (Not what another run of this script, still at work, has there.)
   for left in "$DIR"/."$NAME"-old-* "$DIR"/."$NAME"-new-*; do
     [ -d "$left" ] || continue
     pid="${left##*-}"
     if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] && [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == *bash ]]; then continue; fi
-    if [[ "$left" == */."$NAME"-old-* ]] && [ ! -e "$TARGET" ] && [ -x "$left/Contents/MacOS/$NAME" ]; then
-      mv "$left" "$TARGET"
+    if [[ "$left" == */."$NAME"-old-* ]] && [ -x "$left/Contents/MacOS/$NAME" ] && ! intact "$TARGET"; then
+      rm -rf "$TARGET" 2>/dev/null || true
+      { [ ! -e "$TARGET" ] && mv "$left" "$TARGET"; } \
+        || fail "原来的 Dico 保存在隐藏文件夹 ${left}，没能放回 ${TARGET}。请确认 ${DIR} 可以写入后再运行一次，或手动把它改名为 ${NAME}.app。"
+      echo "已把上次留在一旁的 Dico 放回 ${TARGET}。"
     else
       rm -rf "$left"
     fi
@@ -119,17 +131,25 @@ main() {
     if running >/dev/null; then fail "Dico 没有退出。请先退出它（右键点菜单栏图标 › Quit Dico），再运行一次。"; fi
     reopen=1
   fi
-  # The swap is two renames in one folder: the old version aside, the new one in its place. Whichever fails, `cleanup`
-  # puts the old one back. (Killed outright between the two, the script can do nothing: its next run starts by
-  # putting back what it finds aside.)
+  # The swap is two renames in one folder: the old version aside, the new one in its place. If the second fails, or
+  # the new version is not whole once in place, the old one is put back, and the script says what became of it: back
+  # in its place, or — if that failed too — where it is kept. (Killed outright between the two, the script can do
+  # nothing: its next run starts by putting back what it finds aside.)
+  undo() {  # <what failed>
+    [ -n "$old" ] || fail "$1"
+    if restore; then old=""; fail "$1已恢复原来的 Dico。"; fi
+    local where="$old"
+    old=""
+    fail "$1$(aside "$where")"
+  }
   if [ -e "$TARGET" ]; then
     old="$DIR/.$NAME-old-$$"
     rm -rf "$old"
     mv "$TARGET" "$old" || { old=""; fail "无法替换 ${TARGET}，已取消安装。${kept}"; }
   fi
-  { [ ! -e "$TARGET" ] && mv "$stage" "$TARGET"; } || fail "无法替换 ${TARGET}，已取消安装。${kept:+已恢复原来的 Dico。}"
+  { [ ! -e "$TARGET" ] && mv "$stage" "$TARGET"; } || undo "无法替换 ${TARGET}，已取消安装。"
   stage=""
-  whole "$TARGET" || fail "新版本安装后校验失败，已取消安装。${kept:+已恢复原来的 Dico。}"
+  whole "$TARGET" || undo "新版本安装后校验失败，已取消安装。"
   [ -z "$old" ] || rm -rf "$old"
   old=""
 

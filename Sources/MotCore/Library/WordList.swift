@@ -10,7 +10,7 @@ public enum LanguageTag {
         guard let t = said?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return (nil, nil) }
         let lower = plain(t)
         // ("NA", "und": said, and saying that it is not known — not Nauruan. `saysNone`)
-        let language = none.contains(lower) ? nil : names[lower] ?? code(lower) ?? qualified(lower) ?? joined(lower)
+        let language = none.contains(lower) ? nil : one(lower) ?? directed(lower)
         guard let language else { return (nil, t) }
         return (language, lower == language ? nil : t)
     }
@@ -41,9 +41,52 @@ public enum LanguageTag {
         "undetermined", "not set", "not specified", "inconnu", "inconnue", "aucune", "未知", "无", "無", "不详", "未指定",
     ]
 
+    /// One language, however it is said.
+    private static func one(_ lower: String) -> String? { names[lower] ?? code(lower) ?? qualified(lower) ?? joined(lower) }
+
+    /// The language a word is in, said with the one it is put into: "English to Chinese", "en → zh", "fr->zh", "英译中"
+    /// — the first, a language on each side of what says the direction. (Two languages, read as none: under a first line
+    /// "Term,Language,Chinese meaning" such a column bore nothing out — "Term" was saved as a word, and the English and
+    /// the French "pain" as one word of no language. The review of e2174df, H01.)
+    private static func directed(_ lower: String) -> String? {
+        for mark in [" to ", " into ", "→", "⇒", "➜", "➔", "⟶", "->", "=>", ">", "译", "譯"] {
+            guard let r = lower.range(of: mark) else { continue }
+            let from = lower[..<r.lowerBound].trimmingCharacters(in: .whitespaces)
+            let to = lower[r.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard !from.isEmpty, !to.isEmpty, let language = one(from), one(to) != nil else { return nil }
+            return language
+        }
+        return nil
+    }
+
+    /// Something a language is said in, whatever else it says: one of its words is a language's name or its code —
+    /// "English / French", "EN+FR", "en (learning)". What a column of languages holds, as no other column does, where
+    /// what it says is not one language (`read`).
+    static func mentions(_ said: String) -> Bool {
+        var word = "", found = false
+        func end() {
+            if !word.isEmpty, names[word] != nil || codes[word] != nil { found = true }
+            word = ""
+        }
+        for ch in plain(said) { if ch.isLetter { word.append(ch) } else { end() } }
+        end()
+        return found
+    }
+
+    /// The language something names, and says nothing else: "English", "法语", "Chinese (Simplified)", "Français, Canada" — or,
+    /// `codes`, its code: "fr", "en-US". (`read` takes any two letters for a code, and a language's name with a word or two
+    /// after it for that language's region: "to" and "French toast", of a list of words, are no languages'.)
+    static func named(_ said: String, codes: Bool = false) -> String? {
+        let lower = plain(said)
+        let name = lower.prefix { $0 != "(" && $0 != "," }.trimmingCharacters(in: .whitespaces)
+        if name.count > 1, let l = names[name] { return l }
+        return codes ? code(lower).flatMap { spoken.contains($0) ? $0 : nil } : nil
+    }
+    private static let spoken = Set(names.values)
+
     /// As names are compared: in lower case, its full-width forms — "（", "，", "ＥＮ", the wide space — as the plain ones.
     /// ("英语（美国）" was no language: its bracket parted nothing. G01)
-    private static func plain(_ s: String) -> String {
+    static func plain(_ s: String) -> String {
         var out = String.UnicodeScalarView()
         for u in s.lowercased().unicodeScalars {
             switch u.value {
@@ -158,6 +201,9 @@ public enum LanguageTag {
             ("ru", ["russian", "russe", "русский", "俄语", "俄文"]), ("ko", ["korean", "coréen", "coreen", "한국어", "韩语", "韩文"]),
             ("la", ["latin", "拉丁语"]), ("ar", ["arabic", "arabe", "阿拉伯语"]),
         ]
+        // (As a column of languages says them in Chinese, a character each: "英", "法".)
+        for (code, short) in [("en", "英"), ("fr", "法"), ("de", "德"), ("ja", "日"), ("zh", "中"), ("zh", "汉"), ("zh", "漢"), ("ko", "韩"),
+                              ("ko", "韓"), ("ru", "俄"), ("it", "意"), ("es", "西"), ("pt", "葡")] { m[short] = code }
         for (code, words) in lists { for w in words { m[w] = code } }
         return m
     }()
@@ -216,6 +262,10 @@ public enum WordList {
         /// Columns the first line names that are read as nothing: no word's, time's, language's, nor a column lists have
         /// that is no word's ("meaning", "notes") — "lng", "iso date". Said, not left out unsaid (F07).
         public var unread: [String] = []
+        /// The first line names its first column as the list's languages or its dates, which that column holds, and no
+        /// column as its words: none is read, and that is said. (Read for its first column, such a list was its
+        /// languages saved as words — "Language", "en", "fr". The review of e2174df, H01.)
+        public var wordless = false
         public init() {}
     }
 
@@ -226,6 +276,11 @@ public enum WordList {
     ///   tabs of a text that has one on every line (a TSV however it is read); else a comma, a tab or a semicolon, whichever
     ///   comes first on the line.
     public static func parse(text: String, wholeLines: Bool = false, mark: Character? = nil) -> Parsed {
+        parse(text, wholeLines: wholeLines, mark: mark, anki: nil)
+    }
+
+    /// - Parameter anki: how the text's notes are written, where it is one of Anki's (`AnkiText`).
+    private static func parse(_ text: String, wholeLines: Bool, mark: Character?, anki: AnkiText?) -> Parsed {
         let text = text.replacingOccurrences(of: "\u{FEFF}", with: "")
         var out = Parsed()
         // A line each — read as columns, the lines a CSV has: a field between quotes holds marks and line ends of its own
@@ -233,7 +288,8 @@ public enum WordList {
         // (Parted by the mark the file says, a field between quotes is one after that mark: "apple|\"first⏎second\"" is
         // apple — "second\"" was a word, a quote opened only after a comma, a semicolon or a tab. F09)
         let read = wholeLines ? (lines: physicalLines(of: text), broken: 0, notes: 0) : records(of: text, marks: mark.map { [$0] } ?? defaultMarks)
-        let lines = read.lines
+        // (A line of Anki's that begins with "#" is a remark: a field that does is between quotes.)
+        let lines = anki == nil ? read.lines : read.lines.filter { !$0.hasPrefix("#") }
         out.unclosed = read.broken; out.unclosedNotes = read.notes
         let filled = lines.filter { !blank($0) }
         // (No mark said, and a tab on every line: its columns are parted by the tabs — a column's commas and semicolons
@@ -248,30 +304,45 @@ public enum WordList {
         if let h = lines.firstIndex(where: { !blank($0) }) {
             rest = lines[h...]
             let next = filled.dropFirst().first?.trimmingCharacters(in: .whitespaces)
-            if let named = header(lines[h], marks: marks, next: next, below: Array(lines[(h + 1)...].lazy.filter { !blank($0) }.prefix(evidence))) {
+            if let anki, anki.names != nil || !anki.aside.isEmpty {
+                columns = self.columns(of: anki, filled)
+            } else if let named = header(lines[h], marks: marks, next: next, below: lines[(h + 1)...].filter { !blank($0) }) {
                 rest = lines[(h + 1)...]
                 if !wholeLines {
+                    guard named.word != nil else { out.wordless = true; return out }
                     columns = named
                     out.unread = named.unread
                     // (Parted by the mark that parts the names: a word this app saved may hold a semicolon — "Merci; à demain".)
                     if mark == nil, named.mapped, let m = named.mark { dataMarks = [m] }
                 }
+            } else if let anki {
+                columns = self.columns(of: anki, filled)
+            } else if marks.count == 1, let m = marks.first, let after = unnamed(rows(of: filled, mark: m), mark: m) {
+                // (No names: the word is in the first column, unless that holds what no word is.)
+                columns = after
             }
         }
         var seen = Set<String>()
         // (Made once for the file: one a row took most of the time a long list was read in.)
         let reader = TimeReader()
+        // Days written with strokes — "05/03/2026" —, read once every line has said which of their numbers is the day.
+        var unsure: [(item: Int, said: String)] = [], dayFirst = 0, monthFirst = 0
+        let wordAt = columns.word ?? 0
         for line in rest where !blank(line) {
             let fields = wholeLines ? [] : Self.fields(of: line, marks: dataMarks)
             func at(_ i: Int?) -> String { i.map { fields.indices.contains($0) ? fields[$0].trimmingCharacters(in: .whitespacesAndNewlines) : "" } ?? "" }
             // (A line taken whole is read as it is written, its quotes and all: "\"I agree,\" she replied." was cut at its
             // closing quote, as a CSV's first column — "I agree,". A04)
-            let w = (wholeLines ? wholeLine(line) : firstColumn(of: line, marks: dataMarks)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let said = (wholeLines ? wholeLine(line) : wordAt > 0 ? at(wordAt) : firstColumn(of: line, marks: dataMarks))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let w = anki?.shown(said) ?? said
             if w.isEmpty {
                 // (What another column holds, with no word: said, not lost without a word.)
-                if fields.dropFirst().contains(where: { !blank($0) }) { out.skipped += 1 }
+                if fields.indices.contains(where: { $0 != wordAt && !blank(fields[$0]) }) { out.skipped += 1 }
                 continue
             }
+            // (Bytes read as no character — a file in an encoding not told — make no word: "caf\u{FFFD}" is not "café".)
+            guard !w.unicodeScalars.contains(where: { $0.value == 0xFFFD || $0.value == 0 }) else { out.skipped += 1; continue }
             // A list of saved words, with when each was added: every word of it, whatever it is made of and however long.
             guard columns.time != nil ? w.count <= longestSaved : isWord(w) else { out.skipped += 1; continue }
             // (Its language as the file says it — "en-US", "English", "法语" — is read alike wherever it is kept: "pain" in
@@ -283,8 +354,17 @@ public enum WordList {
             guard seen.insert(w + "\u{1}" + (read.language ?? read.tag ?? "")).inserted else { out.repeated += 1; continue }
             let when = at(columns.time)
             let time = when.isEmpty ? nil : reader.read(when)
-            if !when.isEmpty, time == nil { out.undated += 1 }
+            if !when.isEmpty {
+                if let first = TimeReader.saysDayFirst(when) { if first { dayFirst += 1 } else { monthFirst += 1 } }
+                if time == nil { if TimeReader.isUnsure(when) { unsure.append((out.items.count, when)) } else { out.undated += 1 } }
+            }
             out.items.append(Parsed.Item(word: w, time: time, language: language))
+        }
+        // (The fifth of March or the third of May: as the column's other days say — one of them has a day past the
+        // twelfth —, and not read where none does, or where they say both.)
+        let order: Bool? = dayFirst > 0 && monthFirst == 0 ? true : monthFirst > 0 && dayFirst == 0 ? false : nil
+        for (i, said) in unsure {
+            if let order, let t = reader.read(said, dayFirst: order) { out.items[i].time = t } else { out.undated += 1 }
         }
         return out
     }
@@ -292,18 +372,62 @@ public enum WordList {
     /// What a first line that names the columns says: the word is the first; when it was added, its language — in the
     /// columns so named, if any —; and the mark that parts them.
     struct Columns: Equatable {
+        /// The word's column: the first — or the one the line names so, where the first is another's ("Language,Word,Notes").
+        /// Nil: the first is another's — the list's languages, its dates —, and none is named as the word's.
+        var word: Int? = 0
         var time: Int?, language: Int?
         var mark: Character?
         /// Columns named as no list names its columns (`Parsed.unread`), as written.
         var unread: [String] = []
-        /// More than the word is read.
-        var mapped: Bool { time != nil || language != nil }
+        /// More than the first column's word is read.
+        var mapped: Bool { time != nil || language != nil || word != 0 }
     }
-    static let wordNames: Set<String> = ["word", "words", "headword", "mot", "mots"]
-    static let otherWordNames: Set<String> = ["term", "terms", "expression", "expressions", "vocabulary", "vocab", "entry", "lemma",
-                                              "terme", "termes", "词语", "生词", "词汇"]
-    static let timeNames: Set<String> = ["added", "date", "time", "date added", "ajouté", "ajoute", "添加时间", "时间", "日期", "收藏时间"]
-    static let languageNames: Set<String> = ["language", "lang", "langue", "语言", "语种"]
+    static let wordNames: Set<String> = ["word", "words", "headword", "headwords", "mot", "mots"]
+    static let otherWordNames: Set<String> = ["term", "terms", "expression", "expressions", "vocabulary", "vocab", "entry", "entries",
+                                              "lemma", "lemmas", "terme", "termes", "词语", "生词", "词汇", "詞語", "生詞", "詞彙"]
+    /// The word's column in Chinese: alone on a first line too, above words that are not Chinese (`header`).
+    static let chineseWordNames: Set<String> = ["单词", "词条", "單詞", "詞條"]
+    static let timeNames: Set<String> = ["added", "date", "time", "date added", "added on", "added at", "date saved", "created", "created at",
+                                         "timestamp", "ajouté", "ajoute", "ajouté le", "date d'ajout", "添加时间", "时间", "日期", "收藏时间",
+                                         "添加日期", "收藏日期", "创建时间", "添加時間", "時間", "收藏時間"]
+    static let languageNames: Set<String> = ["language", "languages", "lang", "langs", "langue", "langues", "语言", "语种", "語言", "語種"]
+    /// What a column of the word's language is named with, beside the name itself: "Language code", "Source language",
+    /// "ISO 639-1 language", "language of the word" — not "Target language", "First language", "Language level".
+    static let languageWords: Set<String> = ["code", "codes", "iso", "639", "1", "2", "3", "source", "src", "original", "origin", "word",
+                                             "term", "of", "the", "name", "tag", "id", "key"]
+    static let languageWordsChinese: Set<String> = ["", "源", "原", "原文", "来源", "來源", "单词", "單詞", "词", "詞", "代码", "代碼", "编码", "編碼"]
+
+    /// A name's parts, where it is two names of one column with a stroke between them: "Language / 语言", "date/time".
+    static func parts(of key: String) -> [String] {
+        guard key.contains("/") else { return [key] }
+        let p = key.split(separator: "/", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        return p.contains(where: \.isEmpty) ? [key] : p
+    }
+    /// The word's column, as any list names it: "word", "mot", "单词".
+    static func isStrongWordName(_ key: String) -> Bool { parts(of: key).allSatisfy { wordNames.contains($0) || chineseWordNames.contains($0) } }
+    /// The word's column, those names and the ones that are a list's words too: "term", "expression", "词汇".
+    static func isWordName(_ key: String) -> Bool {
+        parts(of: key).allSatisfy { wordNames.contains($0) || chineseWordNames.contains($0) || otherWordNames.contains($0) }
+    }
+    static func isTimeName(_ key: String) -> Bool { parts(of: key).allSatisfy(timeNames.contains) }
+    static func isLanguageName(_ key: String) -> Bool { parts(of: key).allSatisfy(languageNames.contains) }
+    /// A column named as the word's language in more words than a list's own name for it: "Language code", "Source
+    /// language", "language_code", "源语言" — one of its words is that name, and the others say nothing but that
+    /// (`languageWords`). The lines under it say whether it is (`borneOut`).
+    static func saysLanguage(_ key: String) -> Bool {
+        let words = key.split(whereSeparator: { $0 == " " || $0 == "/" }).map(String.init)
+        var named = false
+        for w in words {
+            if languageNames.contains(w) { named = true; continue }
+            if languageWords.contains(w) { continue }
+            // (Chinese, written without spaces: "源语言", "语言代码".)
+            guard let name = languageNames.first(where: { w.hasPrefix($0) || w.hasSuffix($0) }),
+                  languageWordsChinese.contains(w.hasSuffix(name) ? String(w.dropLast(name.count)) : String(w.dropFirst(name.count)))
+            else { return false }
+            named = true
+        }
+        return named
+    }
     /// Other columns lists have.
     static let otherNames: Set<String> = [
         "meaning", "meanings", "definition", "definitions", "def", "defn", "translation", "translations", "note", "notes",
@@ -311,6 +435,7 @@ public enum WordList {
         "pos", "part of speech", "phonetic", "phonetics", "pronunciation", "ipa", "chinese", "english", "french",
         "sens", "définition", "traduction", "exemple", "exemples", "remarque", "remarques", "phrase",
         "释义", "意思", "解释", "定义", "翻译", "例句", "备注", "笔记", "词性", "音标", "中文", "英文", "法文", "来源", "标签",
+        "釋義", "解釋", "定義", "翻譯", "備註", "筆記", "詞性", "音標", "來源", "標籤",
     ]
 
     static func blank(_ line: String) -> Bool { line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -320,6 +445,8 @@ public enum WordList {
     /// "Oui, volontiers" and "Oui, merci" as one "Oui": B05); another text file as its `layout` says, one that could be
     /// either read as `columns` says (nil: each line whole).
     public static func parse(file text: String, extension ext: String, columns: Bool? = nil) -> Parsed {
+        // (Anki's says itself how it is written, whatever the file is called.)
+        if let anki = AnkiText(text) { return parse(anki.notes, wholeLines: false, mark: anki.mark, anki: anki) }
         switch ext.lowercased() {
         case "tsv": return parse(text: text, mark: "\t")
         case "csv":
@@ -386,29 +513,66 @@ public enum WordList {
             // header, and its column, named otherwise than "language", was not read — the English and the French "pain"
             // one word of no language. F07)
             let w = columnKey(field)
-            let chinese = ["单词", "词条"].contains(w)
+            let chinese = chineseWordNames.contains(w)
             if chinese, !more {
                 guard !(next?.contains(where: { WordAt.isCJK(String($0)) }) ?? false) else { return nil }
                 return Columns(mark: nil)
             }
+            // (Another name of a column of words in Chinese, alone above a list with none: "生词", "英语单词".)
+            if !more, below.count > 1, wordRank(w) != nil, w.allSatisfy({ WordAt.isCJK(String($0)) }),
+               !below.prefix(evidence).contains(where: { $0.contains { WordAt.isCJK(String($0)) } }) { return Columns(mark: nil) }
             guard more else { continue }
             let written = fields(of: line, marks: [m]).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             let names = written.map { $0.lowercased() }, keys = written.map(columnKey)
-            let wordFirst = chinese || wordNames.contains(w) || otherWordNames.contains(w)
-            if wordFirst, let borne = borneOut(keys, by: below, mark: m) {
-                let unread = keys.indices.dropFirst().filter { $0 != borne.time && $0 != borne.language && !keys[$0].isEmpty && !isColumnName(written[$0]) }
-                return Columns(time: borne.time, language: borne.language, mark: m, unread: unread.map { written[$0] })
+            let strong = isStrongWordName(w), wordFirst = strong || isWordName(w)
+            // The word's column: the first — or, the first not named as a word's, the one that is: "Language,Word,Notes",
+            // "Chinese meaning,Term,Language". (Read for its first column, such a list was "Language", "en" and "fr", or
+            // the meanings, saved as its words. The review of e2174df, H01.)
+            let word = wordFirst ? 0 : keys.firstIndex(where: isWordName) ?? 0
+            if isWordName(keys[word]) {
+                // (Another cell of it says what the lines under it do: a line of the list, whose word is "word".)
+                let under = rows(of: below, mark: m).filter { $0 != written }
+                if isLine(written, keys, above: under) { return nil }
+                // (Or it is the name of their numbers: "Entry,Word,Meaning" above "1,apple,苹果".)
+                if kind(of: cells(word, of: under), TimeReader()) == .figures, let named = told(written, keys, by: below, mark: m) { return named }
+            } else {
+                // (None named so: named otherwise, where the lines under it say that these are names.)
+                if let named = told(written, keys, by: below, mark: m) { return named }
+                // (Its first column the list's languages or its dates, by its name and by its lines, and none its words:
+                // nothing says where they are.)
+                if firstIsNoWords(keys, by: below, mark: m) { return Columns(word: nil, mark: m) }
+            }
+            func unread(_ time: Int?, _ language: Int?) -> [String] {
+                keys.indices.filter { $0 != word && $0 != time && $0 != language && !keys[$0].isEmpty && !isNamed(keys[$0]) }
+                    .map { written[$0] }
+            }
+            if let borne = borneOut(keys, word: word, by: below, mark: m) {
+                return Columns(word: word, time: borne.time, language: borne.language, mark: m, unread: unread(borne.time, borne.language))
+            }
+            if word > 0 {
+                // (Named after other columns, and no line bearing it out: a header where every column is named as lists
+                // name theirs — "notes,word,language".)
+                guard keys.indices.allSatisfy({ $0 == word || isColumnName(written[$0]) }) else {
+                    // (Or where the lines say that these are names: "序号,单词,释义" above "1,apple,苹果".)
+                    if let named = told(written, keys, by: below, mark: m) { return named }
+                    continue
+                }
+                let time = keys.indices.first { $0 != word && isTimeName(keys[$0]) }
+                let language = keys.indices.first { $0 != word && isLanguageName(keys[$0]) }
+                return Columns(word: word, time: time, language: language, mark: m)
             }
             // ("term", "expression"…: a list's word too, with every other column named as lists name theirs — "term,added,
             // language,meaning".)
-            guard chinese || wordNames.contains(w)
-                    || (otherWordNames.contains(w) && names.dropFirst().allSatisfy(isColumnName)) else { continue }
+            guard strong || (wordFirst && names.dropFirst().allSatisfy(isColumnName)) else {
+                if let named = told(written, keys, by: below, mark: m) { return named }
+                continue
+            }
             // (Four words or more are no column's name: "word,a single unit of language", "Word, this is a line" are a
             // list's first line.)
             if names.dropFirst().contains(where: { !isColumnName($0) && $0.split(whereSeparator: \.isWhitespace).count >= 4 }) { return nil }
             // (A list names its word's column once: "Words, words, words" is a line of the list — it was its header, and
-            // only "To be or not to be" was kept. F10, the review of 9dcfabb)
-            if keys.dropFirst().contains(where: { wordNames.contains($0) || otherWordNames.contains($0) || ["单词", "词条"].contains($0) }) { return nil }
+            // only "To be or not to be" was kept. F10, the review of 9dcfabb) And "word,词" is a word and what it means.
+            if keys.dropFirst().contains(where: { isWordName($0) || ["词", "詞", "字", "话", "話"].contains($0) }) { return nil }
             // (No other column named as lists name theirs, and written as a sentence is — a capital, then a space after the
             // mark: "Word, please" is a line of the list, not a header of a column "please" — it was, and "Book, please"
             // was read as "Book". F10. A header written by hand in small letters, "word, synonyms", stays one.)
@@ -426,55 +590,124 @@ public enum WordList {
             }
             // (The time and language of a list headed in Chinese too: "单词,language,added" made the English and the French
             // "pain" one word of no language. E03)
-            let time = keys.indices.dropFirst().first { timeNames.contains(keys[$0]) }
-            let language = keys.indices.dropFirst().first { languageNames.contains(keys[$0]) }
-            let unread = keys.indices.dropFirst().filter { $0 != time && $0 != language && !keys[$0].isEmpty && !isColumnName(written[$0]) }
-            return Columns(time: time, language: language, mark: m, unread: unread.map { written[$0] })
+            let time = keys.indices.dropFirst().first { isTimeName(keys[$0]) }
+            let language = keys.indices.dropFirst().first { isLanguageName(keys[$0]) }
+            return Columns(time: time, language: language, mark: m, unread: unread(time, language))
         }
         return nil
     }
 
-    /// How many of the lines under a first line are looked at to tell whether they bear its columns out.
+    /// How many of a column's lines that say something are looked at to tell whether they bear the first line out.
     static let evidence = 40
 
-    /// The columns a first line names as a list names its languages or its dates, where the lines under it have such a
-    /// column: something in it on one line at least, and on most of those lines a language — however it is said, or
-    /// said not to be known — or a date. Nil: no such column, or the lines do not bear it out.
-    static func borneOut(_ keys: [String], by below: [String], mark: Character) -> (time: Int?, language: Int?)? {
-        let time = keys.indices.dropFirst().first { timeNames.contains(keys[$0]) }
-        let language = keys.indices.dropFirst().first { languageNames.contains(keys[$0]) }
-        guard time != nil || language != nil, !below.isEmpty else { return nil }
-        let rows = below.map { fields(of: $0, marks: [mark]).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
-        func holds(_ i: Int?, _ good: (String) -> Bool) -> Bool? {
-            guard let i else { return nil }
-            let said = rows.compactMap { $0.indices.contains(i) && !$0[i].isEmpty ? $0[i] : nil }
-            guard !said.isEmpty else { return nil }
-            return said.filter(good).count * 2 > said.count
+    /// What the lines under a first line say in one of its columns: on how many of them something (the first `evidence`
+    /// of those, wherever they are), on how many of those a language — however it is said, or said not to be known, or
+    /// said with another — or a date; on how many nothing, of how many lines read; and whether one language is said twice.
+    static func said(in column: Int, languages: Bool, by below: [String], mark: Character)
+        -> (said: Int, good: Int, empty: Int, rows: Int, twice: Bool) {
+        var said = 0, good = 0, empty = 0, rows = 0, counts: [String: Int] = [:]
+        let reader = TimeReader()
+        for line in below {
+            rows += 1
+            let fields = fields(of: line, marks: [mark])
+            guard fields.indices.contains(column) else { continue }
+            let v = fields[column].trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.isEmpty { empty += 1; continue }
+            said += 1
+            if languages {
+                let read = LanguageTag.read(v).language
+                if let read { counts[read, default: 0] += 1 }
+                if read != nil || LanguageTag.saysNone(v) || LanguageTag.mentions(v) { good += 1 }
+            } else if reader.read(v) != nil || TimeReader.isUnsure(v) {
+                good += 1
+            }
+            if said >= evidence { break }
         }
-        let languages = holds(language) { LanguageTag.read($0).language != nil || LanguageTag.saysNone($0) }
-        let reader = time == nil ? nil : TimeReader()
-        let times = holds(time) { reader?.read($0) != nil }
-        // (One of the two borne out, and neither belied: a column of dates under "language" is no list's.)
-        guard languages == true || times == true, languages != false, times != false else { return nil }
-        return (time, language)
+        return (said, good, empty, rows, counts.values.contains { $0 > 1 })
+    }
+
+    /// The columns a first line names as a list names its languages or its dates, where the lines under it bear one of
+    /// them out: on most of the lines that say something in it, a language or a date (`said`). Nil: no such column, or
+    /// none borne out.
+    ///
+    /// One is enough. A column so named whose lines say something else is still the column the line names: what it
+    /// says is told as not read — dates as "could not be read", languages as "not known" — and the line is no word.
+    /// (A column of days — "2026-03-05", not read as times — undid the whole first line, the languages beside it too:
+    /// "Term" was saved as a word and the English and the French "pain" as one word of no language. And 40 lines with
+    /// nothing in the column of languages, the 41st saying one, bore nothing out. The review of e2174df, H01.)
+    ///
+    /// The word's column named as one ("Term", "词汇"), a column of languages or dates with nothing in it on any line
+    /// bears the line out too: no line of writing has two marks with nothing between them on every line.
+    /// Not named as one ("Front", "Original", "原词"), it is the first column where the line names three columns or
+    /// more, a column beside it is borne out by what its lines say — its dates, or languages of which one is said
+    /// twice, as a list's words share their few languages (a column of what words mean that happen to be languages'
+    /// names, "l'anglais,English", says each once) — and the first is itself named as nothing else a list has, in no
+    /// more words than a name.
+    /// - Parameter word: the word's column.
+    static func borneOut(_ keys: [String], word: Int = 0, by below: [String], mark: Character) -> (time: Int?, language: Int?)? {
+        let others = keys.indices.filter { $0 != word }
+        let time = others.first { isTimeName(keys[$0]) }
+        let named = others.first { isLanguageName(keys[$0]) }
+        let language = named ?? others.first { saysLanguage(keys[$0]) }
+        guard time != nil || language != nil, !below.isEmpty, keys.indices.contains(word) else { return nil }
+        let l = language.map { said(in: $0, languages: true, by: below, mark: mark) }
+        let t = time.map { said(in: $0, languages: false, by: below, mark: mark) }
+        func holds(_ c: (said: Int, good: Int, empty: Int, rows: Int, twice: Bool)?) -> Bool? {
+            guard let c, c.said > 0 else { return nil }
+            return c.good * 2 > c.said
+        }
+        let languages = holds(l), times = holds(t)
+        guard isWordName(keys[word]) else {
+            let k = keys[word]
+            guard keys.count >= 3, !k.isEmpty, !isTimeName(k), !isLanguageName(k), !saysLanguage(k), k.split(separator: " ").count < 4,
+                  times == true || (languages == true && (l!.said < 3 || l!.twice)) else { return nil }
+            return (time, named ?? (languages == true ? language : nil))
+        }
+        let blank = [l, t].contains { c in c.map { $0.said == 0 && $0.rows > 0 && $0.empty == $0.rows } ?? false }
+        guard languages == true || times == true || (blank && languages != false && times != false) else { return nil }
+        // (Named in other words — "Source language" —, a column is the languages' where its lines say languages.)
+        return (time, named ?? (languages == true ? language : nil))
+    }
+
+    /// A first line that names its first column as the list's languages or its dates and no column as its words, three
+    /// columns or more, above lines that bear the first out: dates on most of them, or languages of which one is said
+    /// twice. ("Language,语言" above "English,英语" and "French,法语" is a list of words, its first "Language".)
+    static func firstIsNoWords(_ keys: [String], by below: [String], mark: Character) -> Bool {
+        guard keys.count >= 3, let k = keys.first, !keys.contains(where: isWordName) else { return false }
+        let languages = isLanguageName(k)
+        guard languages || isTimeName(k) else { return false }
+        let c = said(in: 0, languages: languages, by: below, mark: mark)
+        return c.said >= 2 && c.good * 2 > c.said && (!languages || c.twice)
     }
 
     /// A column's name, as lists name them — a stop or a colon after it, or what is between brackets, aside: "def.",
     /// "meaning (e.g.)", "释义：".
     static func isColumnName(_ name: String) -> Bool {
         let n = columnKey(name)
-        return !n.isEmpty && (wordNames.contains(n) || ["单词", "词条"].contains(n) || timeNames.contains(n) || languageNames.contains(n)
-            || otherNames.contains(n))
+        return !n.isEmpty && parts(of: n).allSatisfy {
+            wordNames.contains($0) || chineseWordNames.contains($0) || timeNames.contains($0) || languageNames.contains($0) || otherNames.contains($0)
+        }
     }
 
     /// A column's name as names are compared, to tell a header and to bind its columns alike: in lower case, without the
     /// quotes around it, what is between brackets after it, nor a stop or a colon at its end — "Language (ISO)",
-    /// "\"added\"", "langue :", "语言（代码）", "date [ISO]" are language, added, langue, 语言, date (F07).
+    /// "\"added\"", "langue :", "语言（代码）", "date [ISO]" are language, added, langue, 语言, date (F07). Its full-width
+    /// letters as the plain ones, its words parted by one space however they are joined, and Chinese written with spaces
+    /// between its characters without them: "Ｗｏｒｄ", "language_code", "date-added", "单 词" are word, language code,
+    /// date added, 单词 (the review of e2174df, H01).
     static func columnKey(_ name: String) -> String {
         let quotes = CharacterSet(charactersIn: "\"'“”‘’«»「」")
-        var n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: quotes)
+        var n = LanguageTag.plain(name).trimmingCharacters(in: quotes)
         if let open = n.firstIndex(where: { "([（【".contains($0) }), open > n.startIndex { n = String(n[..<open]) }
-        return n.trimmingCharacters(in: CharacterSet(charactersIn: " .:：。").union(.whitespaces).union(quotes))
+        n = n.trimmingCharacters(in: CharacterSet(charactersIn: " .:：。*").union(.whitespaces).union(quotes))
+        guard n.contains(where: { $0 == " " || $0 == "_" || $0 == "-" || $0 == "\t" || $0 == "\u{A0}" }) else { return n }
+        let words = n.split(whereSeparator: { $0 == " " || $0 == "_" || $0 == "-" || $0 == "\t" || $0 == "\u{A0}" }).map(String.init)
+        var out = ""
+        for w in words {
+            if let a = out.last, let b = w.first, !(WordAt.isCJK(String(a)) && WordAt.isCJK(String(b))) { out.append(" ") }
+            out += w
+        }
+        return out
     }
 
     /// A first line that names the columns (`header`).
@@ -601,9 +834,11 @@ public enum WordList {
         }
     }
 
-    /// A line taken whole: up to a tab (the one mark that parts columns then); a line that is one field between quotes,
-    /// as a CSV writes it ("\"Yes, please.\""), without them.
+    /// A line taken whole: up to a tab (the one mark that parts columns then) after what sets the line in; a line that is
+    /// one field between quotes, as a CSV writes it ("\"Yes, please.\""), without them. (Of lines set in by a tab each, a
+    /// paragraph's or an outline's, nothing was read.)
     public static func wholeLine(_ line: String) -> String {
+        let line = line.trimmingCharacters(in: .whitespaces)
         let t = (line.firstIndex(of: "\t").map { String(line[..<$0]) } ?? line).trimmingCharacters(in: .whitespaces)
         return quotedWhole(t) ?? t
     }
@@ -651,21 +886,26 @@ public enum WordList {
     public static func columnMark(of text: String) -> Character? { reading(text).mark }
 
     private static func reading(_ text: String) -> (layout: Layout, mark: Character?) {
+        if let anki = AnkiText(text) { return (.columns, anki.mark) }
         // (A field between quotes over several lines is in one: C02.)
-        let all = logicalLines(of: text.replacingOccurrences(of: "\u{FEFF}", with: ""))
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let written = logicalLines(of: text.replacingOccurrences(of: "\u{FEFF}", with: "")).filter { !blank($0) }
+        let all = written.map { $0.trimmingCharacters(in: .whitespaces) }
         guard all.count >= 2 else { return (.lines, nil) }
         // A first line that names the columns — "headword,meaning" — says the file is of columns, parted by its mark: as
         // `header` reads it, the line a list's words are read after. ("Word, what does it mean?" was taken for a list
         // headed "Word": "Word" and "Yes" were all that were kept of two sentences. E02)
         var lines = all
         var named: Character?
-        if let h = header(all[0], next: all[1], below: Array(all.dropFirst().prefix(evidence))) {
+        if let h = header(all[0], next: all[1], below: Array(all.dropFirst())) {
             named = h.mark
             lines.removeFirst()
         }
         guard !lines.isEmpty else { return (.lines, nil) }
-        if lines.allSatisfy({ $0.contains("\t") }) { return (.columns, "\t") }
+        // (A tab at a line's end parts a column with nothing in it: "chat⇥", the one word of a list with no language, had the
+        // others' lost. Lines that only begin with one are set in, not parted.)
+        if written.suffix(lines.count).allSatisfy({ $0.contains("\t") }), lines.filter({ $0.contains("\t") }).count * 2 >= lines.count {
+            return (.columns, "\t")
+        }
         if let named, lines.allSatisfy({ markIndex($0, named) != nil }) { return (.columns, named) }
         for mark: Character in [",", ";"] {
             // (A mark inside the quote a line begins with is the quoted sentence's: "\"Sophie,attends\" dit-elle" has no
@@ -784,12 +1024,103 @@ public enum WordList {
             calendar = c
         }
 
-        func read(_ s: String) -> Date? {
+        /// - Parameter dayFirst: how a day written with strokes is read where it does not say itself (`day`).
+        func read(_ s: String, dayFirst: Bool? = nil) -> Date? {
             let s = s.trimmingCharacters(in: .whitespaces)
             if let d = quick(s) { return d }
             if let d = zoned(s) { return d }
             for f in formatters { if let d = f.date(from: s) { return d } }
-            return nil
+            return day(s, dayFirst: dayFirst)
+        }
+
+        /// A day as lists write it, alone or with a clock time after it: its year first — "2026-03-05", "2026/3/5",
+        /// "2026.03.05", "2026年3月5日" —; its year last after stops, the day first — "05.03.2026" —; or its year last
+        /// after strokes or hyphens — "05/03/2026" —, which is the fifth of March or the third of May: the one it can
+        /// only be ("25/03/2026"), else as `dayFirst` says, and not read at all (nil) where nothing says.
+        /// With no clock time, the day's first moment. (No day alone was read: under "Added", a column of "2026-03-05"
+        /// was three dates "not read" — and, under "Term", undid the whole first line. The review of e2174df, H01.)
+        func day(_ s: String, dayFirst: Bool? = nil) -> Date? {
+            guard let p = Self.shape(of: s) else { return nil }
+            var y = p.a, mo = p.b, d = p.c
+            switch p.order {
+            case .yearFirst: break
+            case .dayFirst: (y, mo, d) = (p.c, p.b, p.a)
+            case .unsure:
+                guard let first = p.a > 12 ? true : p.b > 12 ? false : dayFirst else { return nil }
+                (y, mo, d) = first ? (p.c, p.b, p.a) : (p.c, p.a, p.b)
+            }
+            guard (1...12).contains(mo), (1...31).contains(d), p.hour < 24, p.minute < 60, p.second < 60 else { return nil }
+            if !p.timed {
+                // (The first moment the day has: midnight, or what the clocks moved it to.)
+                guard let noon = calendar.date(from: DateComponents(year: y, month: mo, day: d, hour: 12)) else { return nil }
+                let back = calendar.dateComponents([.year, .month, .day], from: noon)
+                return back.year == y && back.month == mo && back.day == d ? calendar.startOfDay(for: noon) : nil
+            }
+            guard let date = calendar.date(from: DateComponents(year: y, month: mo, day: d, hour: p.hour, minute: p.minute, second: p.second))
+            else { return nil }
+            let back = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            return back.year == y && back.month == mo && back.day == d && back.hour == p.hour && back.minute == p.minute
+                && back.second == p.second ? date : nil
+        }
+
+        enum Order { case yearFirst, dayFirst, unsure }
+
+        /// A day's three numbers as written, which of them comes first, and the clock time after them (`day`). Nil: not
+        /// written as a day is.
+        static func shape(of s: String) -> (order: Order, a: Int, b: Int, c: Int, hour: Int, minute: Int, second: Int, timed: Bool)? {
+            let u = Array(s.trimmingCharacters(in: .whitespaces).unicodeScalars)
+            var i = 0
+            func number(_ most: Int) -> (value: Int, digits: Int)? {
+                var v = 0, n = 0
+                while i < u.count, n < most, (48...57).contains(u[i].value) { v = v * 10 + Int(u[i].value - 48); i += 1; n += 1 }
+                return n > 0 ? (v, n) : nil
+            }
+            guard let a = number(4), i < u.count else { return nil }
+            let first = u[i]; i += 1
+            guard let b = number(2), i < u.count else { return nil }
+            let second = u[i]; i += 1
+            guard let c = number(4) else { return nil }
+            let order: Order
+            if first == "年", second == "月" {
+                guard a.digits == 4, c.digits <= 2 else { return nil }
+                if i < u.count, u[i] == "日" || u[i] == "号" || u[i] == "號" { i += 1 }
+                order = .yearFirst
+            } else {
+                guard first == second, first == "-" || first == "/" || first == "." else { return nil }
+                if a.digits == 4, c.digits <= 2 { order = .yearFirst }
+                else if c.digits == 4, a.digits <= 2 { order = first == "." ? .dayFirst : .unsure }
+                else { return nil }
+            }
+            guard i < u.count else { return (order, a.value, b.value, c.value, 0, 0, 0, false) }
+            guard u[i] == " " || u[i] == "T" || u[i] == "t" else { return nil }
+            if u[i] == " " { while i < u.count, u[i] == " " { i += 1 } } else { i += 1 }
+            guard let h = number(2), i < u.count, u[i] == ":" else { return nil }
+            i += 1
+            guard let m = number(2), m.digits == 2 else { return nil }
+            var sec = 0
+            if i < u.count, u[i] == ":" {
+                i += 1
+                guard let x = number(2), x.digits == 2 else { return nil }
+                sec = x.value
+            }
+            guard i == u.count else { return nil }
+            return (order, a.value, b.value, c.value, h.value, m.value, sec, true)
+        }
+
+        /// A day written so that it is the fifth of March or the third of May: "05/03/2026", "5-3-2026 14:10".
+        static func isUnsure(_ s: String) -> Bool {
+            guard let p = shape(of: s) else { return false }
+            return p.order == .unsure && p.a <= 12 && p.b <= 12
+        }
+
+        /// What a day written with strokes says of which of its numbers is the day — "25/03/2026" the first, "03/25/2026"
+        /// the second —, where it says: nil for one that could be either, and for any other writing.
+        static func saysDayFirst(_ s: String) -> Bool? {
+            // (Most times begin with their year: told at once.)
+            let u = s.utf8
+            guard u.count >= 8, !u.prefix(4).allSatisfy({ (48...57).contains($0) }) else { return nil }
+            guard let p = shape(of: s), p.order == .unsure, (p.a > 12) != (p.b > 12) else { return nil }
+            return p.a > 12
         }
 
         /// A time that says how far it is from UTC — "2026-10-25 02:30:00+01:00", "2026-10-25T00:30:00Z", "2026-10-25
@@ -897,11 +1228,106 @@ public enum WordList {
         return field
     }
 
-    /// A file's text: UTF-8, or UTF-16 where its first bytes say so (a spreadsheet's "Unicode text").
+    /// A file's text: UTF-8, or UTF-16 where its first bytes say so (a spreadsheet's "Unicode text") — or where they do
+    /// not, and its bytes are those of UTF-16: every other one of them nothing, in a text of Latin letters. (Read as
+    /// UTF-8, such a file's words were saved with a character of nothing between their letters — "T\0e\0r\0m" —, three
+    /// of them "imported". The review of e2174df, H12.)
+    /// Else the bytes a spreadsheet of before UTF-8 writes, where they are those: Windows' Western letters ("café", its
+    /// "é" one byte), or its Chinese. Bytes that are no text this reads are read as nothing: no word is made of them
+    /// (`parse` leaves out a word with a character that was not read).
+    ///
+    /// A text is what most of it says it is. One in UTF-8 with a byte damaged, or its last letter cut short, is UTF-8
+    /// still (`isDamagedUTF8`): the word it is in is left out, and counted, and the others are read. And a byte of nothing
+    /// or two strayed into a text — what a disk padded its end with, a letter's place — do not make it none.
     public static func text(of data: Data) -> String {
-        let first = [UInt8](data.prefix(2))
-        if first == [0xFF, 0xFE] || first == [0xFE, 0xFF], let text = String(data: data, encoding: .utf16) { return text }
-        return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        let first = [UInt8](data.prefix(3))
+        if first.starts(with: [0xFF, 0xFE]) || first.starts(with: [0xFE, 0xFF]), let text = String(data: data, encoding: .utf16) { return text }
+        var data = data
+        if data.contains(0) {
+            if let text = unmarkedUTF16(data) { return text }
+            data = data[..<(data.lastIndex { $0 != 0 }.map { data.index(after: $0) } ?? data.startIndex)]
+            // (More of them than strayed in: bytes of another kind.)
+            guard data.lazy.filter({ $0 == 0 }).count * 8 < data.count else { return "" }
+        }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        let lenient = String(decoding: data, as: UTF8.self)
+        if first == [0xEF, 0xBB, 0xBF] || isDamagedUTF8(lenient) { return lenient }
+        return legacy(data) ?? lenient
+    }
+
+    /// Bytes read as UTF-8 as far as they are that, one that makes no character as U+FFFD: a text in UTF-8, damaged — not
+    /// one in other bytes, of which a pair makes such a character by chance. It has more letters of a list's — with an
+    /// accent, of a phonetic alphabet, Chinese — than bytes that make none; or, of any alphabet, four times as many. (By
+    /// chance two bytes of Chinese as Windows writes it make a letter one time in five, a Greek one or a Hebrew one as
+    /// often as one with an accent: of 20,000 such lists of one or two words by chance, 0.2% pass for damaged UTF-8; of
+    /// eight, none.)
+    static func isDamagedUTF8(_ lenient: String) -> Bool {
+        var letters = 0, good = 0, bad = 0
+        for u in lenient.unicodeScalars where u.value >= 0x80 {
+            if u.value == 0xFFFD { bad += 1; continue }
+            good += 1
+            if u.value >= 0x800 || (0xC0..<0x300).contains(u.value) { letters += 1 }
+        }
+        return letters > bad || good >= 4 * bad
+    }
+
+    /// UTF-16 with nothing before it to say which of a character's two bytes comes first: the order in which the text's
+    /// plain characters — its Latin letters, its marks, its line ends — have nothing as their other byte. A quarter of its
+    /// characters at least are such, in a list of words (all of them, in a text of a few characters: a byte of nothing
+    /// strayed into six others is no such text), and four times as many as have nothing as their first byte the other
+    /// way. Nil: neither order makes a text of it — a character of nothing, one not read, a control.
+    static func unmarkedUTF16(_ data: Data) -> String? {
+        guard data.count >= 2, data.count % 2 == 0 else { return nil }
+        let head = data.prefix(1 << 16)
+        var even = 0, odd = 0
+        for (i, b) in head.enumerated() where b == 0 { if i % 2 == 0 { even += 1 } else { odd += 1 } }
+        // (Little-endian: a plain character's second byte is the one that is nothing.)
+        let order: String.Encoding = odd > even ? .utf16LittleEndian : .utf16BigEndian
+        let plain = max(even, odd), units = head.count / 2
+        guard plain >= 4 * min(even, odd), plain * 4 >= units, units >= 8 || plain == units,
+              let text = String(data: data, encoding: order),
+              !text.unicodeScalars.contains(where: { u in
+                  u.value == 0xFFFD || u.value == 0xFFFE
+                      || (u.value < 0x20 && u.value != 9 && u.value != 10 && u.value != 13) || (0x7F...0x9F).contains(u.value)
+              }) else { return nil }
+        return text
+    }
+
+    /// A text in the bytes of before UTF-8, told by how its bytes past ASCII stand. One alone is a Western letter as
+    /// Windows writes it (code page 1252: "café"), and so are two between letters ("créée"); three or more together, or
+    /// two with no letter on either side (a field of one character), are Chinese as Windows writes it (GB 18030, two
+    /// bytes a character). Read as what most of its runs are. Nil: bytes that one has no character for.
+    ///
+    /// The letters with an accent and the phonetic ones that Chinese Windows writes are its own too, whatever stands
+    /// beside them: "é", "è", "ê", "à", "ù" and most of pinyin's are 0xA8 and a byte ("¨¦" in the West, where no accent
+    /// stands alone); "â", "ç", "ô", "œ" and most of the phonetic alphabet are four bytes, the second and the fourth of
+    /// them a digit's. (Two bytes between two letters, they made a list of French words Western: "¨¦t¨¦" for "été".)
+    static func legacy(_ data: Data) -> String? {
+        let bytes = [UInt8](data)
+        func letter(_ i: Int) -> Bool { bytes.indices.contains(i) && ((65...90).contains(bytes[i]) || (97...122).contains(bytes[i])) }
+        var western = 0, chinese = 0, i = 0
+        while i < bytes.count {
+            guard bytes[i] >= 0x80 else { i += 1; continue }
+            func at(_ k: Int, _ r: ClosedRange<UInt8>) -> Bool { i + k < bytes.count && r.contains(bytes[i + k]) }
+            if bytes[i] == 0xA8, at(1, 0xA1...0xC0) { chinese += 1; i += 2; continue }
+            if at(0, 0x81...0x84), at(1, 0x30...0x39), at(2, 0x81...0xFE), at(3, 0x30...0x39) { chinese += 1; i += 4; continue }
+            var j = i
+            while j < bytes.count, bytes[j] >= 0x80 { j += 1 }
+            if j - i == 1 || (j - i == 2 && (letter(i - 1) || letter(j))) { western += 1 } else { chinese += 1 }
+            i = j
+        }
+        guard western + chinese > 0 else { return nil }
+        // (No character of a kind no text has: one not read, a private one, a control of the second hundred.)
+        func whole(_ text: String?) -> String? {
+            guard let text, !text.unicodeScalars.contains(where: { $0.value == 0xFFFD || (0xE000...0xF8FF).contains($0.value) || (0x80...0x9F).contains($0.value) })
+            else { return nil }
+            return text
+        }
+        if chinese > western {
+            let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+            return whole(String(data: data, encoding: gb))
+        }
+        return whole(String(data: data, encoding: .windowsCP1252))
     }
 
     /// The longest word or expression kept in the history.
@@ -916,20 +1342,19 @@ public enum WordList {
 
     /// The starred words as a CSV a spreadsheet opens as it is (with the mark that says UTF-8): word, when it was
     /// added, the language it was saved in (where that is known).
-    /// The time is the clock's, which a spreadsheet reads as a time. In the hour that comes twice the night the clocks
-    /// go back, the clock's time names two moments: the one it is not read as is written with how far it is from UTC
-    /// — "2026-10-25 02:30:00+01:00" — and read back as the moment it was. (Both read as the first: a word saved in the
-    /// second hour came back an hour early. The review of 002d542, G11.)
+    /// The time is the clock's with how far that is from UTC — "2026-10-25 02:30:00+01:00" —: the moment it was, read
+    /// back as that moment wherever the file is read. (Written as the clock's time alone, a backup read on a Mac in
+    /// another time zone — or on this one after a journey — put every word hours away from when it was saved, and
+    /// words saved in the hour the clocks give twice in another order. Only that hour's second time was written with
+    /// its distance: the review of 002d542, G11; every time is, since the review of e2174df, H11.) A file written
+    /// before, its times the clock's alone, is read as before: at this Mac's clock.
     public static func csv(_ items: [(word: String, time: Date, language: String?)]) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let reader = TimeReader()
         func clock(_ t: Date) -> String {
-            let said = f.string(from: t)
-            if let back = reader.quick(said), abs(back.timeIntervalSince(t)) < 1 { return said }
             let away = f.timeZone.secondsFromGMT(for: t)
-            return said + String(format: "%@%02d:%02d", away < 0 ? "-" : "+", abs(away) / 3600, abs(away) % 3600 / 60)
+            return f.string(from: t) + String(format: "%@%02d:%02d", away < 0 ? "-" : "+", abs(away) / 3600, abs(away) % 3600 / 60)
         }
         func quoted(_ s: String) -> String {
             s.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) || s.hasPrefix(" ") || s.hasSuffix(" ")

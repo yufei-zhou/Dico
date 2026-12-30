@@ -294,11 +294,25 @@ public class MotDictionary: @unchecked Sendable {
     public func resource(_ rawPath: String) -> Data? { nil }
     /// Headwords starting with a prefix.
     public func keys(withPrefix prefix: String, limit: Int) -> [String] { [] }
+    /// Where this dictionary says an English verb with a particle has its object — "live in" none, "check sth↔in" after the
+    /// particle too, "break sb/sth in" between them only. Empty: it says nothing of it.
+    public func objectPlaces(of verb: String, with particle: String) -> ObjectPlaces { [] }
     /// Headwords whose entries give this Chinese word for theirs (see `ChineseIndex`).
     public func headwords(forChinese word: String, limit: Int) -> [ChineseIndex.Hit] { [] }
+    /// The same, those only near the word asked for no more than `near` finds in all: they are the slow part.
+    func headwords(forChinese word: String, limit: Int, near: Int) -> [ChineseIndex.Hit] { headwords(forChinese: word, limit: limit) }
     /// A dictionary of Chinese words says, in its own entry for the word, that it is the name of a thing (a noun). nil:
     /// it has no entry for the word — a dictionary that explains other languages' words has none.
     public func namesAThing(chinese word: String) -> Bool? { nil }
+    /// A dictionary of Chinese words that is one of another language's too (the system's Oxford, both ways) says which
+    /// sense of its entry for a word of that language gives a Chinese one: "answer", 回答, the first (0). nil: none does,
+    /// or it is no such dictionary.
+    public func sense(of word: String, giving chinese: String) -> Int? { nil }
+    /// For a Chinese word whose own entry, in a dictionary of Chinese words, gives no name for it that any dictionary lists
+    /// — asked only then —: the names given by the entries that are the same word's ("冰淇淋 = 冰激凌").
+    public func headwords(forTheSameAs word: String, limit: Int) -> [ChineseIndex.Hit] { [] }
+    /// The same, where those give none either: the nouns its entry says the word is ("树叶": a leaf, of "tree leaf").
+    public func nouns(forChinese word: String) -> [ChineseIndex.Hit] { [] }
     /// What a list's row says beside the word, from the index of the dictionary's Chinese: its first senses' Chinese.
     public func chineseLine(of word: String) -> String? { nil }
     /// Base forms this dictionary's data records for an inflected form (accents must agree).
@@ -328,11 +342,13 @@ public class MotDictionary: @unchecked Sendable {
         return out
     }
 
-    /// The key is the word: its letters and accents, in capitals throughout only if the word is too.
+    /// The key is the word: its letters and accents, in capitals throughout only if the word is too. A ligature is its two
+    /// letters: "soeur" is sœur — a dictionary that has French words with the ligature only had nothing for a text written
+    /// without it, and a page filed under both ("oeuf") was taken for a form of another word on it (lompe).
     static func same(_ key: String, as word: String) -> Bool {
         let k = Fold.punctuation(key)
         if k == word { return true }
-        guard k.lowercased() == word.lowercased() else { return false }
+        guard Fold.unligatured(k.lowercased()) == Fold.unligatured(word.lowercased()) else { return false }
         return !(k.count > 1 && k == k.uppercased()) || word == word.uppercased()
     }
 
@@ -349,12 +365,16 @@ public class MotDictionary: @unchecked Sendable {
     }
 
     /// Shared accent rule: among candidates whose folded key equals the folded word, keep exact
-    /// spellings; otherwise fall back according to `accents`.
+    /// spellings — else those that write a ligature where the word has two letters, or the other way round ("coeur" is
+    /// cœur: `same`) —; otherwise fall back according to `accents`.
     static func choose<T>(_ candidates: [T], word w: String, accents: AccentMatch, key: (T) -> String) -> [T] {
         guard !candidates.isEmpty else { return [] }
         let lower = w.lowercased()
         let chosen = candidates.filter { Fold.punctuation(key($0)).lowercased() == lower }
         if !chosen.isEmpty { return chosen }
+        let letters = Fold.unligatured(lower)
+        let written = candidates.filter { Fold.unligatured(Fold.punctuation(key($0)).lowercased()) == letters }
+        if !written.isEmpty { return written }
         switch accents {
         case .exact: return []
         case .typed: if lower.folding(options: .diacriticInsensitive, locale: nil) != lower { return [] }
@@ -709,6 +729,25 @@ public final class MDictDictionary: MotDictionary, @unchecked Sendable {
         index.keys(withPrefix: Fold.key(prefix), limit: limit)
     }
 
+    /// Whether its keys are written with their objects (see `ObjectPlaces.areWritten`), once it is known.
+    private var writesObjects: Bool?
+    private let writesObjectsLock = NSLock()
+
+    public override func objectPlaces(of verb: String, with particle: String) -> ObjectPlaces {
+        func keys(_ verb: String) -> [String] { index.keys(withPrefix: verb + " ", limit: 2000) }
+        let writes = writesObjectsLock.withLock {
+            if let known = writesObjects { return known }
+            let now = ObjectPlaces.areWritten(keys: keys)
+            writesObjects = now
+            return now
+        }
+        let verb = Fold.key(verb), particle = Fold.key(particle)
+        if writes { return ObjectPlaces.said(by: keys(verb), verb: verb, particle: particle) }
+        // (By the pages of the expression itself, or of its two words joined: Webster's "live in" is a part of its "live-in".)
+        return articles(for: verb + " " + particle, accents: .exact).filter { $0.anchor == nil }.prefix(3)
+            .reduce(into: []) { $0.formUnion(ObjectPlaces.said(byPage: $1.html)) }
+    }
+
     /// The files of a dictionary's folder its pages may have: styles, scripts, fonts, pictures, sounds.
     static let pageFileTypes: Set<String> = ["css", "js", "ttf", "otf", "woff", "woff2", "eot", "png", "jpg", "jpeg", "gif", "svg",
                                              "webp", "bmp", "ico", "mp3", "wav", "ogg", "oga", "opus", "spx", "m4a", "aac"]
@@ -738,6 +777,10 @@ public final class MDictDictionary: MotDictionary, @unchecked Sendable {
 
     public override func headwords(forChinese word: String, limit: Int) -> [ChineseIndex.Hit] {
         chineseIndex()?.find(word, limit: limit) ?? []
+    }
+
+    override func headwords(forChinese word: String, limit: Int, near: Int) -> [ChineseIndex.Hit] {
+        chineseIndex()?.find(word, limit: limit, near: near) ?? []
     }
 
     public override func chineseLine(of word: String) -> String? {

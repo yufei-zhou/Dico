@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/yufei-zhou/Dico/main/install.sh | b
 | Esc | 关闭弹窗 |
 
 - 取词和打开窗口的按键都能在设置里换；词典可以拖动排序、改名，分别决定出现在窗口还是弹窗里。
-- 导入了带中文释义的词典，就能直接输入中文查英语或法语单词。
+- 导入了带中文释义的词典，就能直接输入中文查英语或法语单词；在别的 app 里选中一个中文词再按取词键也一样，按哪种语言的键就查哪种语言。
 - 菜单栏图标上点右键可以暂停取词（Pause Word Capture）。
 - 想让 Dico 随登录自动打开，在设置里打开 Open at login。
 - 生词本在菜单 File 里导入和导出（CSV、文本，或 merriam-webster.com 保存下来的 Saved Words 网页）。
@@ -64,6 +64,8 @@ curl -fsSL https://raw.githubusercontent.com/yufei-zhou/Dico/main/install.sh | b
 - 按 ⌘↩ 或点 Ask AI；
 - 取词时，指着的单词或选中的文字在词典里查不到；用 Claude 时，还有词典里没有中文释义的词；
 - 输入后按回车，词典里查不到。
+
+问过的问题会记住答案，再遇到时直接显示，不再发送。觉得答案不对，对着已经显示的答案再按一次 ⌘↩（或再点一次 Ask AI），会重新问一次，新的答案替换原来的。（在句子里取的词，第一次按 ⌘↩ 问的是它在这句话里的意思。）
 
 没有填 key 就什么都不发。除了 AI，Dico 只在播放某些词典里的在线录音（维基共享资源）时联网，没有统计，也没有遥测。
 

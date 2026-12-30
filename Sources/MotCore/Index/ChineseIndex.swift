@@ -340,10 +340,18 @@ public final class ChineseIndex: @unchecked Sendable {
         /// The word asked for is the name of a thing (`namesAThing`), and the entry gives it with 的 or 地 after it: a
         /// word for what is of the thing — "dairy": 牛奶的, "lunar": 月亮的 —, not the thing's own ("milk", "moon").
         public let attribute: Bool
+        /// Where its entry comes to the definition that gives the word: after how many others (an expression explained in
+        /// another word's entry, where that entry comes to it) — and how many other words that definition gives before it.
+        public let rank: Int
+        public let after: Int
+        /// Of a dictionary of Chinese words, which of the word's own entries it is of: 0, what the word mostly is ("打" dǎ,
+        /// to beat), then the others written so (dá, a dozen).
+        public let reading: Int
 
-        public init(key: String, term: String, sense: Int, exact: Bool, direct: Bool? = nil, attribute: Bool = false) {
+        public init(key: String, term: String, sense: Int, exact: Bool, direct: Bool? = nil, attribute: Bool = false,
+                    rank: Int? = nil, after: Int = 0, reading: Int = 0) {
             self.key = key; self.term = term; self.sense = sense; self.exact = exact; self.direct = direct ?? exact
-            self.attribute = attribute
+            self.attribute = attribute; self.rank = rank ?? sense; self.after = after; self.reading = reading
         }
     }
 
@@ -464,7 +472,10 @@ public final class ChineseIndex: @unchecked Sendable {
     /// (`rank`). In the same definition, the entry that says more first (a common word's is the longer one), a word
     /// given first in its definition before one given after others, and before all a definition that is the word
     /// alone ("France": 法国 — not "Franco-": 法国的；法国人的；…).
-    public func find(_ word: String, limit: Int) -> [Hit] {
+    ///
+    /// Those that give a longer word are looked for through the whole index, some milliseconds of work: only where the
+    /// others are fewer than `near` (`limit`, if not said), and up to so many finds.
+    public func find(_ word: String, limit: Int, near: Int? = nil) -> [Hit] {
         guard terms > 0, !word.isEmpty else { return [] }
         lock.lock(); defer { lock.unlock() }
         let forms = Self.forms(of: word)
@@ -479,7 +490,8 @@ public final class ChineseIndex: @unchecked Sendable {
             // (What an account begins with is the word's name — "七国集团" for "G7" —, after the names definitions give.)
             let tier = of >= Self.account ? (pos == 0 ? 1 : 2) : 0
             let score = Double(min(n, Self.counted)) / (1 + 0.5 * Double(pos)) * (of == 1 ? 3 : 1) * (term == word ? 1 : 0.6)
-            found.append(Found(hit: Hit(key: key, term: term, sense: sense, exact: true, direct: tier < 2, attribute: thing && term != word),
+            found.append(Found(hit: Hit(key: key, term: term, sense: sense, exact: true, direct: tier < 2, attribute: thing && term != word,
+                                        rank: rank, after: pos),
                                tier: tier, rank: rank, score: score, says: n, of: of,
                                names: term == word && pos == 0 && of <= 2 && n >= 2 && !(key.first?.isUppercase ?? true)))
         }
@@ -546,11 +558,12 @@ public final class ChineseIndex: @unchecked Sendable {
         var out: [Hit] = []
         var seen = Set<String>()
         for f in found where out.count < limit && seen.insert(f.hit.key).inserted { out.append(f.hit.attribute ? naming[f.hit.key] ?? f.hit : f.hit) }
-        guard out.count < limit else { return out }
+        let near = min(near ?? limit, limit)
+        guard out.count < near else { return out }
         let escaped = word.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_")
         qHolds.reset(); qHolds.bind(1, "%" + escaped + "%")
         for i in 0..<3 { qHolds.bind(Int32(i + 2), i < forms.count ? forms[i] : forms[0]) }
-        qHolds.bind(5, limit - out.count)
+        qHolds.bind(5, near - out.count)
         while (try? qHolds.step()) == true { out.append(Hit(key: qHolds.text(0), term: qHolds.text(1), sense: qHolds.int(2), exact: false)) }
         return out
     }

@@ -94,8 +94,8 @@ final class PillButton: NSButton {
 
 /// The popup's search field as the pills beside it are drawn: a light-grey capsule of their height, the field inside
 /// without a bezel, its text as far from the round end as theirs. A click anywhere in it types in the field. The field
-/// is as tall as the capsule: its line (the selection's band, the caret) in the middle of it, and the lowercase letters
-/// of what is typed (or its Chinese), the capital of its placeholder — `CentredTextField`.
+/// is as tall as the capsule: its line (the selection's band, the caret) in the middle of it, and so what is typed, by its
+/// first letter (`WordMiddle.typedHeight`), and its placeholder, by its capital — `CentredTextField`.
 final class SearchCapsule: NSView {
     /// From the capsule's edge to its text (the pills' too).
     static let textInset: CGFloat = 12
@@ -123,6 +123,11 @@ final class SearchCapsule: NSView {
     private static let glass: NSImage? = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
         .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
     private static let glassAlpha: CGFloat = 0.5
+    /// Where its picture begins, from the capsule's top: half a point under the middle, on the screen's pixel grid. (In the
+    /// middle by all of its ink, handle and all, its ring stood a point over it, and over the letters beside it.)
+    static func glassTop(_ height: CGFloat, in capsule: CGFloat, scale: CGFloat) -> CGFloat {
+        (((capsule - height) / 2 + 0.5) * scale).rounded() / scale
+    }
 
     init(field: PopupSearchField) {
         self.field = field
@@ -149,9 +154,8 @@ final class SearchCapsule: NSView {
         NSColor(white: 0, alpha: 0.055).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         if showsIcon, let glass = Self.glass {
-            // (On the screen's pixel grid, not on whole points: that set it half a point high.)
-            let s = glass.size, scale = window?.backingScaleFactor ?? 2
-            glass.draw(in: NSRect(x: Self.iconInset, y: ((bounds.height - s.height) / 2 * scale).rounded() / scale, width: s.width, height: s.height),
+            let s = glass.size, top = Self.glassTop(s.height, in: bounds.height, scale: window?.backingScaleFactor ?? 2)
+            glass.draw(in: NSRect(x: Self.iconInset, y: bounds.height - s.height - top, width: s.width, height: s.height),
                        from: .zero, operation: .sourceOver, fraction: Self.glassAlpha)
         }
     }
@@ -171,16 +175,16 @@ final class SearchCapsule: NSView {
     override func cursorUpdate(with event: NSEvent) { NSCursor.iBeam.set() }
 }
 
-/// One line of a list's row, set on a baseline, on the screen's pixel grid: of a word, its own middle in the middle of the
-/// row; of a label, its capitals'. (Text set in the middle of its line's height, ascender to descender, sat 1–1.5 pt low
-/// beside its row's middle.) Cut at the end with "…" where it is wider than its room — not after a part of speech,
+/// One line of a list's row, set on a baseline, on the screen's pixel grid: of a word, most words' middle in the middle of
+/// the row; of a label, its capitals'. (Text set in the middle of its line's height, ascender to descender, sat 1–1.5 pt
+/// low beside its row's middle.) Cut at the end with "…" where it is wider than its room — not after a part of speech,
 /// without what it says.
 enum RowText {
-    /// The baseline that puts this very word's own middle at `middle` (`WordMiddle`): a row's word, which may be
-    /// anything — "moon" by its lowercase letters, "NASA", "1984" and "苹果" by their whole height, "Paris" between. (By
-    /// its lowercase letters whatever it was, a word in capitals, figures or Chinese stood 1.3 pt high in its lit row.)
-    static func baseline(of word: String, middle: CGFloat, font: NSFont, scale: CGFloat) -> CGFloat {
-        ((middle + WordMiddle.height(of: word, font: font)) * scale).rounded() / scale
+    /// The baseline of a word alone in its row, whatever the word: halfway between where a lowercase word and one in
+    /// capitals would have it, half a point at most from nearly every word's own middle. (By each word's own, one's line
+    /// stood a point higher in its row than the next one's; by the lowercase letters, a word in capitals stood 1.3 pt high.)
+    static func word(middle: CGFloat, font: NSFont, scale: CGFloat) -> CGFloat {
+        ((middle + (font.xHeight + font.capHeight) / 4) * scale).rounded() / scale
     }
 
     /// The baseline that puts the font's capitals in the middle at `middle`: of a label that begins with one — a pill's, a
@@ -413,12 +417,12 @@ final class SuggestionList: NSView {
                 s.append(NSAttributedString(string: mark, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold), .kern: 0.8,
                                                                        .foregroundColor: Self.markColor]))
             }
-            let line = Self.baselines(in: r, word: item.word, scale: scale)
+            let line = Self.baselines(in: r, scale: scale)
             let meaning = gloss?(item)
             // (A word known from the start to have nothing under it stands alone, in the row's middle.)
             if meaning == nil { waited.insert(Self.name(item)) }
             let alone = meaning?.isEmpty == true && !waited.contains(Self.name(item))
-            RowText.draw(s, x: c.text, baseline: alone ? RowText.baseline(of: item.word, middle: r.midY, font: font, scale: scale) : line.word, width: room)
+            RowText.draw(s, x: c.text, baseline: alone ? RowText.word(middle: r.midY, font: font, scale: scale) : line.word, width: room)
             // What it means, under it from where it begins.
             if let g = meaning, !g.isEmpty {
                 RowText.draw(NSAttributedString(string: g, attributes: [.font: Self.glossFont, .foregroundColor: NSColor.secondaryLabelColor]),
@@ -427,17 +431,15 @@ final class SuggestionList: NSView {
         }
     }
 
-    /// A word's row: its two lines as one block in the row's middle, on the screen's pixel grid — from the top of this
-    /// very word (`WordMiddle.top`: its lowercase letters' for "moon", its capitals' for "NASA", its square's for "苹果",
-    /// between for "Paris") to the foot of the gloss's Chinese, a tenth of its size under its baseline (measured: a point
-    /// at 11) — the gloss a line of the word's font under the word. (From the top of its lowercase letters whatever it
-    /// was, a word in capitals had 5 pt over it and 7.5 under its gloss. A row whose gloss is not read yet has its word
-    /// where it will be: a gloss read late does not move it — nor does what the gloss says.)
-    static func baselines(in r: NSRect, word: String, scale: CGFloat) -> (word: CGFloat, gloss: CGFloat) {
+    /// A word's row: its two lines as one block in the row's middle, on the screen's pixel grid — from the top of a
+    /// capital, which a tall letter reaches too, to the foot of the gloss's Chinese, a tenth of its size under its baseline
+    /// (measured: a point at 11) — the gloss a line of the word's font under the word. The same in every row, whatever its
+    /// word: the lines of a list are evenly apart, and a gloss read late does not move its word. (From the mean top of the
+    /// word's own letters, "apple" had 4.5 pt over its l and 7.7 under its gloss.)
+    static func baselines(in r: NSRect, scale: CGFloat) -> (word: CGFloat, gloss: CGFloat) {
         let drop = ((wordFont.ascender - wordFont.descender + wordFont.leading) * scale).rounded() / scale
-        let top = WordMiddle.top(of: word, font: wordFont)
-        let block = top + drop + glossFont.pointSize * 0.09
-        let word = ((r.midY - block / 2 + top) * scale).rounded() / scale
+        let block = wordFont.capHeight + drop + glossFont.pointSize * 0.09
+        let word = ((r.midY - block / 2 + wordFont.capHeight) * scale).rounded() / scale
         return (word, word + drop)
     }
 

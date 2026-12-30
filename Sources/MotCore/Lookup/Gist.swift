@@ -352,19 +352,45 @@ public enum Gist {
     /// (`ChineseIndexBuilder`): one of its own in their order — an expression's own, read at its place —; past the
     /// entry's own (`sensesIndexed` of them at most), what it says of the expressions it explains
     /// (`expressionDefinitions`), each with its expression. nil: it has none numbered so.
+    ///
+    /// Of one of its own, `level` is how common the dictionary marks it, 1 the commonest: the Oxford Advanced Learner's
+    /// gives the senses of its commonest 5,000 words a level each, A1 to C1. nil: not marked, or an expression's.
     static func indexedDefinition(_ sense: Int, of article: MotDictionary.Article, as word: String, whole: Bool = false)
-        -> (text: String, label: String?, expression: String?)? {
+        -> (text: String, label: String?, expression: String?, level: Int?)? {
         guard sense >= 0 else { return nil }
-        let most = Swift.min(sense + 1, sensesIndexed)
-        let own: [(text: String, label: String?)] = whole
-            ? wholeDefinitionTexts(for: article, as: word, max: most).map { (text: $0, label: nil) }
-            : labelledDefinitionTexts(for: article, as: word, max: most)
-        if sense < own.count { return (own[sense].text, own[sense].label, nil) }
+        let own = locatedDefinitions(of: article, as: word, max: Swift.min(sense + 1, sensesIndexed), whole: whole)
+        let count = own?.found.count ?? 0
+        if let own, sense < count {
+            let text = own.found[sense].text, at = own.found[sense].at
+            return (plain(text), whole ? nil : PartOfSpeech.label(before: at, in: PartOfSpeech.marks(in: own.html)), nil,
+                    article.anchor == nil && !explainsInside(article, word) ? level(ofDefinitionAt: at, in: own.html) : nil)
+        }
         // (It has fewer of its own than were asked for: all of them, or all an index numbers.)
         guard article.anchor == nil, !explainsInside(article, word) else { return nil }
-        let more = expressionDefinitions(of: article, max: sense - own.count + 1, whole: whole)
-        return sense - own.count < more.count ? (more[sense - own.count].text, nil, more[sense - own.count].expression) : nil
+        let more = expressionDefinitions(of: article, max: sense - count + 1, whole: whole)
+        return sense - count < more.count ? (more[sense - count].text, nil, more[sense - count].expression, nil) : nil
     }
+
+    /// The level said before a definition, in its own item of the list; an entry of one sense, which has no list, says it
+    /// at its head.
+    private static func level(ofDefinitionAt at: Int, in html: String) -> Int? {
+        let ns = NSString(string: html)
+        let item = ns.range(of: "<li", options: [.backwards, .literal], range: NSRange(location: 0, length: at))
+        let from = item.location == NSNotFound ? 0 : item.location
+        return level(at: ns.range(of: levelMark, options: [.backwards, .literal], range: NSRange(location: from, length: at - from)), in: ns)
+    }
+
+    /// How common the dictionary marks a word, at the head of its entry: as its commonest sense.
+    static func level(of article: MotDictionary.Article) -> Int? {
+        let ns = NSString(string: article.html)
+        return article.anchor == nil ? level(at: ns.range(of: levelMark, options: .literal), in: ns) : nil
+    }
+
+    private static func level(at mark: NSRange, in ns: NSString) -> Int? {
+        guard mark.location != NSNotFound, NSMaxRange(mark) + 2 <= ns.length else { return nil }
+        return ["A1", "A2", "B1", "B2", "C1", "C2"].firstIndex(of: ns.substring(with: NSRange(location: NSMaxRange(mark), length: 2))).map { $0 + 1 }
+    }
+    private static let levelMark = "type=\"cefr\" class=\"t-boxtag\">"
 
     /// The part of an entry that explains the expression whose place is `anchor` (an element's id): that element, where
     /// it holds definitions; where it is only the expression's heading — the Oxford Advanced's: "give up" in "give" —,

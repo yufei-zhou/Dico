@@ -92,9 +92,8 @@ final class SidebarRowView: NSTableRowView {
 }
 
 /// A row of the window's list: its word — a form's "→", its language, its star — and what it means after it, on the
-/// word's baseline (a gloss in Chinese, of a taller font, moves nothing: one line of the two would). A word's lowercase
-/// letters in the middle of its row, where its mark is (`RowText`); a group's title low in its taller row, over its
-/// group, where it was.
+/// word's baseline (a gloss in Chinese, of a taller font, moves nothing: one line of the two would). Every word at one
+/// height in its row (`PanelController.rowBaseline`); a group's title low in its taller row, over its group, where it was.
 final class ListCell: NSTableCellView {
     static let id = NSUserInterfaceItemIdentifier("cell")
     let word = NSTextField(labelWithString: "")
@@ -506,7 +505,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
             field.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18),
             field.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
             // (`fieldRoom` taller than its own height over it and under it: the letters drawn higher than their line
-            // are not cut off. Its line, and its lowercase letters, in the middle of where it was.)
+            // are not cut off. Its line in the middle of where it was.)
             field.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: Self.titleBar + 12 - Self.fieldRoom),
             field.heightAnchor.constraint(equalToConstant: field.intrinsicContentSize.height + 2 * Self.fieldRoom),
             rule.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18),
@@ -863,8 +862,15 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
             NSApp.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
+        focusField()
+    }
+
+    /// The field has the keys, what stands in it selected, from its start. (Typed in already, that goes on, as in the popup's:
+    /// given the keys anew it would begin another editing, and ⌘Z would not bring back the words before.)
+    private func focusField() {
+        if field.currentEditor() == nil { panel.makeFirstResponder(field) }
         field.currentEditor()?.selectAll(nil)
+        field.currentEditor()?.scrollRangeToVisible(NSRange())
     }
 
     /// The lists of words could not be written to the disk: said once, in this window — when it is there to say it
@@ -953,11 +959,12 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         // once chosen. Each letter of it looked up, the page went through English words, and one stayed in the history.)
         if editor?.hasMarkedText() == true { return }
         // (A line pasted with its line break — a line copied whole: one line, the break a space. Kept, it went on to a
-        // second line out of sight, and what was typed next with it.)
+        // second line out of sight, and what was typed next with it. As long as it was: Windows' line break, two characters
+        // made one space, threw at ⌘Z.)
         if let editor, editor.string.rangeOfCharacter(from: .newlines) != nil {
             let caret = editor.selectedRange().location
-            editor.string = editor.string.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines).joined(separator: " ")
-            editor.setSelectedRange(NSRange(location: min(caret, (editor.string as NSString).length), length: 0))
+            editor.string = editor.string.components(separatedBy: .newlines).joined(separator: " ")
+            editor.setSelectedRange(NSRange(location: caret, length: 0))
         }
         fieldChanged(byTyping: true)
     }
@@ -1053,6 +1060,8 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     private(set) var debugUnknown: [String] = []
     /// Tests: the columns the last import did not read (F07).
     private(set) var debugUnread: [String] = []
+    /// Tests: the last import read a list with no column of words (`WordList.Parsed.wordless`).
+    private(set) var debugWordless = 0
 
 
     private func askWhichToRemove(_ word: String, languages: [String]) {
@@ -1777,6 +1786,8 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         case #selector(NSResponder.pageDown(_:)), #selector(NSResponder.scrollPageDown(_:)): moveSelection(10); return true
         case #selector(NSResponder.pageUp(_:)), #selector(NSResponder.scrollPageUp(_:)): moveSelection(-10); return true
         case #selector(NSResponder.insertNewline(_:)):
+            // (What is typed on from here is taken back by itself: "moon", ↩, "light" — ⌘Z is "moon" again.)
+            textView.breakUndoCoalescing()
             settlePage()
             // (Like a click: a word of the wordbook or the history is not moved to the top of the history.)
             if let w = selectedWord {
@@ -1818,7 +1829,8 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     private func keyEquivalent(_ e: NSEvent) -> Bool {
         let flags = e.shortcutModifiers
         guard flags == .command || flags == [.command, .shift] else { return false }
-        if e.keyCode == 36 || e.keyCode == 76 { return command("return") }
+        // (Held down, it asks once, as in the popup.)
+        if e.keyCode == 36 || e.keyCode == 76 { return e.isARepeat || command("return") }
         // ⌘⌫ with nothing typed: the selected word leaves the list shown (typing, it deletes what was typed).
         if e.keyCode == 51, flags == .command, field.stringValue.isEmpty { return command("delete") }
         return command(e.shortcutKey)
@@ -1837,7 +1849,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
     /// The AI on the word shown, as it was looked up (else on what is typed).
     func askAboutShown() {
         // (A misspelt word: as written, not the guess shown for it — as in the popup.)
-        let shown = article.currentResult.map { $0.asWritten ?? ($0.query.isEmpty ? $0.headword : $0.query) } ?? ""
+        let shown = article.currentResult.map { ArticleView.askSubject(of: $0) } ?? ""
         let subject = shown.isEmpty ? field.stringValue.trimmingCharacters(in: .whitespaces) : shown
         if !subject.isEmpty { onAsk?(subject, true) }
     }
@@ -1849,7 +1861,7 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         case "return":      // ⌘↩: as the page's button
             askAI()
         case "w": hide()
-        case "l": panel.makeFirstResponder(field); field.currentEditor()?.selectAll(nil)
+        case "l": focusField()
         case "r": settlePage(); article.pronounce()   // (the word typed, not the one before it: its page first)
         case "d": starPressed()
         case "[":
@@ -1947,20 +1959,17 @@ final class PanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NS
         let header: Bool
         if row < rows.count, case .header = rows[row] { header = true } else { header = false }
         let scale = tableView.window?.backingScaleFactor ?? 2
-        let word = row < rows.count ? rows[row].word ?? "" : ""
-        let baseline = header ? Self.titleBaseline : Self.rowBaseline(of: word, scale: scale)
+        let baseline = header ? Self.titleBaseline : Self.rowBaseline(scale: scale)
         cell.show(rowText(row, baseline: baseline), gloss: rowGloss(row), header: header, baseline: baseline)
         return cell
     }
 
-    /// How far a row's baseline is under its middle: halfway between where its word alone would have it (`WordMiddle`) and
-    /// where what it means would, which is Chinese in nearly every row — by the word alone, so that a gloss read late
-    /// moves nothing. Two heights are all it comes to, a pixel apart: 4 pt for "moon", "yoga" and "Paris", 4.5 for
-    /// "hello", "NASA", "1984" and "苹果"; neither the word nor its gloss is more than 0.4 pt off the middle of the lit
-    /// row. (By the font's lowercase letters whatever the word was, "NASA" stood 1.3 pt high in it, and every gloss 0.8.)
-    static func rowBaseline(of word: String, scale: CGFloat) -> CGFloat {
-        let middle = (WordMiddle.height(of: word, font: body) + WordMiddle.chineseHeight(ListCell.glossFont)) / 2
-        return (middle * scale).rounded() / scale
+    /// How far a row's baseline is under its middle: halfway between where a capital alone would have it and where what the
+    /// word means would, which is Chinese in nearly every row. 4.5 pt, whatever the word: the lines of a list are evenly
+    /// apart, and a word's capitals and its gloss are each within 0.3 pt of the middle of the lit row. (By each word's own
+    /// letters, "moon" stood a pixel higher in its row than "hello" in the next.)
+    static func rowBaseline(scale: CGFloat) -> CGFloat {
+        ((body.capHeight / 2 + WordMiddle.chineseHeight(ListCell.glossFont)) / 2 * scale).rounded() / scale
     }
 
     /// How much taller the search field is than its own height, over it and under it: room for its letters, drawn
@@ -2338,40 +2347,17 @@ extension PanelController: NSMenuDelegate {
             }
             return (0, 0, 0)
         }
-        var found: [WordList.Parsed.Item] = []
-        var skipped = 0, repeated = 0, undated = 0, unclosed = 0, unclosedNotes = 0, unread: [String] = []
+        let files = urls.map { Self.imported($0, columns: columnsOf[$0]) }
+        let found = files.flatMap(\.parsed.items)
+        func total(_ count: KeyPath<WordList.Parsed, Int>) -> Int { files.reduce(0) { $0 + $1.parsed[keyPath: count] } }
+        let skipped = total(\.skipped), repeated = total(\.repeated), undated = total(\.undated)
+        let unclosed = total(\.unclosed), unclosedNotes = total(\.unclosedNotes)
+        var unread: [String] = []
+        for c in files.flatMap(\.parsed.unread) where !unread.contains(c) { unread.append(c) }
         // (A web page among them: what is said when no word is found is about pages.)
-        var page = false
-        for url in urls {
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let ext = url.pathExtension.lowercased()
-            if ext == "webarchive" {
-                // (Safari's "Web Archive": the page's HTML is inside, as its main resource.)
-                let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-                if let main = plist?["WebMainResource"] as? [String: Any], let html = main["WebResourceData"] as? Data {
-                    found += WordList.words(fromHTML: String(decoding: html, as: UTF8.self)).map { WordList.Parsed.Item(word: $0) }
-                }
-                page = true
-                continue
-            }
-            let text = WordList.text(of: data)
-            if WordList.isWebPage(text, extension: ext) {
-                page = true
-                found += WordList.words(fromHTML: text).map { WordList.Parsed.Item(word: $0) }
-            } else {
-                // (A TSV parted by its tabs, a CSV by its one mark: a column's commas are its own. A text file of one
-                // expression a line keeps its commas; one of columns is parted by the mark on all its lines; one that
-                // could be either, as asked.)
-                let parsed = WordList.parse(file: text, extension: ext, columns: columnsOf[url])
-                found += parsed.items
-                skipped += parsed.skipped
-                repeated += parsed.repeated
-                undated += parsed.undated
-                unclosed += parsed.unclosed
-                unclosedNotes += parsed.unclosedNotes
-                for c in parsed.unread where !unread.contains(c) { unread.append(c) }
-            }
-        }
+        let page = files.contains(where: \.page)
+        // (Lists whose first column is their languages or their dates, none named as their words: what is said then.)
+        let wordless = files.filter(\.parsed.wordless).count
         let now = Date()
         // (A millisecond apart: a file's words keep their order, and a later import's are all newer.)
         let imported = words.importStarred(found.enumerated().map {
@@ -2381,14 +2367,16 @@ extension PanelController: NSMenuDelegate {
         debugKeptOnce = keptOnce.map { "\($0.word) (\($0.said))" }
         debugUnknown = unknown.map { "\($0.word) (\($0.said))" }
         debugUnread = unread
+        debugWordless = wordless
         if !quiet {
             if !panel.isVisible { show(query: nil) }
             setListMode(.starred)
             let alert = NSAlert()
-            alert.messageText = found.isEmpty ? "No words found in the file" : "Imported \(added) \(added == 1 ? "word" : "words")"
+            alert.messageText = found.isEmpty ? "No words found in the \(files.count > 1 ? "files" : "file")" : "Imported \(added) \(added == 1 ? "word" : "words")"
             var notes: [String] = []
             if found.isEmpty {
                 notes.append(page ? "Save your Merriam-Webster word list from the browser as a web page (.html or .webarchive), then import that file."
+                             : wordless > 0 ? "The first column is not the words. Name the column of words “Word”."
                                   : "A list is a text file with one word per line, or a CSV with the words in its first column.")
             } else if added + keptOnce.count < found.count {
                 notes.append("\(found.count - added - keptOnce.count) already in Saved Words.")
@@ -2415,6 +2403,7 @@ extension PanelController: NSMenuDelegate {
                 notes.append("\(unclosed) \(unclosed == 1 ? "quote was" : "quotes were") never closed: read up to the line's end"
                     + (unclosedNotes > 0 ? ", and \(unclosedNotes) \(unclosedNotes == 1 ? "line" : "lines") of \(unclosed == 1 ? "its" : "their") note left out." : "."))
             }
+            if !found.isEmpty, let none = Self.note(ofFilesWithNoWords: files) { notes.append(none) }
             // (Columns named as no list names its columns: not read, and said — F07.)
             if !unread.isEmpty {
                 let some = unread.prefix(4).map { "“\($0)”" }.joined(separator: ", ") + (unread.count > 4 ? "…" : "")
@@ -2424,6 +2413,55 @@ extension PanelController: NSMenuDelegate {
             alert.beginSheetModal(for: panel)
         }
         return (found.count, added, skipped)
+    }
+
+    /// A file of an import, as it is read.
+    struct ImportedFile {
+        let name: String
+        var parsed = WordList.Parsed()
+        /// A web page, not a list.
+        var page = false
+    }
+
+    static func imported(_ url: URL, columns: Bool?) -> ImportedFile {
+        var file = ImportedFile(name: url.lastPathComponent)
+        guard let data = try? Data(contentsOf: url) else { return file }
+        let ext = url.pathExtension.lowercased()
+        func items(_ html: String) -> [WordList.Parsed.Item] { WordList.words(fromHTML: html).map { WordList.Parsed.Item(word: $0) } }
+        if ext == "webarchive" {
+            // (Safari's "Web Archive": the page's HTML is inside, as its main resource.)
+            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            if let main = plist?["WebMainResource"] as? [String: Any], let html = main["WebResourceData"] as? Data {
+                file.parsed.items = items(String(decoding: html, as: UTF8.self))
+            }
+            file.page = true
+            return file
+        }
+        let text = WordList.text(of: data)
+        file.page = WordList.isWebPage(text, extension: ext)
+        if file.page {
+            file.parsed.items = items(text)
+        } else {
+            // (A TSV parted by its tabs, a CSV by its one mark: a column's commas are its own. A text file of one
+            // expression a line keeps its commas; one of columns is parted by the mark on all its lines; one that
+            // could be either, as asked.)
+            file.parsed = WordList.parse(file: text, extension: ext, columns: columns)
+        }
+        return file
+    }
+
+    /// What is said of the files that gave no word when others gave some: which they are, whatever they are — a list with
+    /// no column of words, a page with none, an empty text, a file that could not be read —, and how a list's column of
+    /// words is named. (What the others gave looked like all there was: "Imported 2 words". Said of lists alone at
+    /// first, and only how many: the review of 5114d87.)
+    static func note(ofFilesWithNoWords files: [ImportedFile]) -> String? {
+        func named(_ files: [ImportedFile]) -> String {
+            files.prefix(8).map { "“\($0.name)”" }.joined(separator: ", ") + (files.count > 8 ? " and \(files.count - 8) more" : "")
+        }
+        let none = files.filter(\.parsed.items.isEmpty), lists = none.filter(\.parsed.wordless)
+        guard !none.isEmpty else { return nil }
+        return "No words found in \(named(none))."
+            + (lists.isEmpty ? "" : lists.count == none.count ? " Name the column of words “Word”." : " Name the column of words “Word” in \(named(lists)).")
     }
 
     func openExportWordsDialog() {

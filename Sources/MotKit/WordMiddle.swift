@@ -2,19 +2,28 @@ import AppKit
 import CoreText
 
 /// Where the eye takes a word's middle to be, over its baseline: what is put in the middle of the box that holds the
-/// word — a field's capsule, the band of what is selected in it, a list's lit row.
+/// word — a field's capsule, the band of what is selected in it, a pill.
 ///
 /// No one height is every word's middle. "moon" is its lowercase letters (the x-height); "HIPSTER", "42" and "苹果" are
 /// as tall as capitals; "hello" and "Paris" are in between: some of their letters are tall. A word set by its lowercase
 /// letters whatever it holds stood 1.2 pt high when it was all capitals (13 pt: in the band of what is selected, 2.2 pt
-/// over it and 4.5 under); set by its capitals, a lowercase word stood as much too low.
+/// over it and 4.5 under).
 ///
-/// So: each letter is as tall as its body — a lowercase letter's top or its ascender's, a capital's, a figure's — and the
-/// word's top is the mean of its letters' tops, each letter counting by its width; the middle is halfway from the
-/// baseline to it. What hangs under the baseline or floats over a letter is not of its height: a tail ("yoga" stays
-/// where "moon" is, "Hipster" where "Paris" is — with its p's tail counted, its capital stood 1.1 pt high in the band
-/// of what is selected), the dot of an i, an accent ("définition" is no taller than "definition"). Never lower than the
-/// middle of the font's lowercase letters, never higher than that of its capitals.
+/// The eye goes by two things, and a word's middle is halfway between them:
+/// - its letters. Each is as tall as it looks — a lowercase letter's top or its ascender's, a capital's, a figure's, an
+///   accent's; an i's dot weighs nothing —, their top is the mean of theirs, each counting by its width, and their middle is
+///   halfway from the baseline to it;
+/// - its outline, from its highest point to its lowest: one tall letter makes the word reach higher, whatever the others
+///   are. A tail counts for 0.7 of its depth.
+/// Never lower than the middle of the font's lowercase letters, never higher than that of its capitals. (By the letters
+/// alone, "apple" looked high in the field, for its l, and "Paris" and "hello" higher.)
+///
+/// Measured: six judges — AI models, each shown real pictures of the app without being told which was which — said which
+/// of two to four heights a pixel apart looks in the middle, for 34 words in the popup's field, in the band of what is
+/// selected in the window's and in pills. In 40 of the 46 cases this, or the nearest height they were shown, is the one
+/// most of them chose, or one of two they split evenly on; elsewhere it is a pixel off. (A capital's middle for every word,
+/// close to what the system's own fields have, was too low for all six in every word without a tall letter; so was, at
+/// 17 pt, halfway from the letters' to it.)
 public enum WordMiddle {
     /// From the foot to the mean top of the letters of `text`, over the baseline. (The foot is the baseline, but a
     /// Chinese character's, whose square reaches under it.)
@@ -45,7 +54,7 @@ public enum WordMiddle {
                 width += w
                 // (A Chinese character: its square, not its ink — "一" is a stroke. 0.79 of the size over the baseline to
                 // 0.08 under it: its middle 0.355 over, as measured for PingFang.)
-                tops += w * (chinese ? 0.79 * size : min(bodyTop(of: c, in: runFont) ?? boxes[i].maxY, capitals * 1.07))
+                tops += w * (chinese ? 0.79 * size : min(dotless(c, in: runFont) ?? boxes[i].maxY, capitals * 1.07))
                 feet += w * (chinese ? -0.08 * size : 0)
             }
         }
@@ -53,49 +62,47 @@ public enum WordMiddle {
         return (feet / width, tops / width)
     }
 
-    /// The top of a letter's body: of the letter without its accent, of an i or a j without its dot. Nil: the font has
-    /// no such letter (the glyph's own top is taken).
-    private static func bodyTop(of c: Unicode.Scalar, in font: CTFont) -> CGFloat? {
-        var base = String(c).decomposedStringWithCanonicalMapping.unicodeScalars.first ?? c
-        if base == "i" { base = "\u{131}" } else if base == "j" { base = "\u{237}" }
-        guard base != c else { return nil }
-        var units = Array(String(base).utf16), glyphs = [CGGlyph](repeating: 0, count: 2)
-        guard units.count <= 2, CTFontGetGlyphsForCharacters(font, &units, &glyphs, units.count), glyphs[0] != 0 else { return nil }
+    /// The top of an i or a j without its dot. Nil: another letter, or the font has none without (the glyph's own top is
+    /// taken).
+    private static func dotless(_ c: Unicode.Scalar, in font: CTFont) -> CGFloat? {
+        guard c == "i" || c == "j" else { return nil }
+        var unit: UniChar = c == "i" ? 0x131 : 0x237, glyph: CGGlyph = 0
+        guard CTFontGetGlyphsForCharacters(font, &unit, &glyph, 1), glyph != 0 else { return nil }
         var box = CGRect.zero
-        CTFontGetBoundingRectsForGlyphs(font, .horizontal, glyphs, &box, 1)
+        CTFontGetBoundingRectsForGlyphs(font, .horizontal, &glyph, &box, 1)
         return box.isEmpty ? nil : box.maxY
     }
 
-    /// How far over its baseline the top of `text` is taken to be — of a block of lines that begins with it: its letters'
-    /// mean top, never under the font's lowercase letters' nor over its capitals' (Chinese: its square's).
-    public static func top(of text: String, font: NSFont) -> CGFloat {
-        let e = extent(of: text, font: font)
-        return min(max(e.top, font.xHeight), containsCJK(text) ? max(font.capHeight, 0.79 * font.pointSize) : font.capHeight)
+    /// The highest point of what is drawn of `text`, over the baseline, and the depth of the lowest under it.
+    private static func outline(of text: String, font: NSFont) -> (top: CGFloat, depth: CGFloat) {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+        let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        return ink.isEmpty ? (font.xHeight, 0) : (ink.maxY, max(0, -ink.minY))
     }
 
     /// How far over its baseline the middle of `text` is.
     public static func height(of text: String, font: NSFont) -> CGFloat {
-        let e = extent(of: text, font: font)
-        return min(max((e.foot + e.top) / 2, font.xHeight / 2), containsCJK(text) ? chineseHeight(font) : font.capHeight / 2)
+        let letters = extent(of: text, font: font)
+        if containsCJK(text) { return min(max((letters.foot + letters.top) / 2, font.xHeight / 2), chineseHeight(font)) }
+        let outline = outline(of: text, font: font)
+        return min(max((letters.top / 2 + (outline.top - 0.7 * outline.depth) / 2) / 2, font.xHeight / 2), font.capHeight / 2)
     }
 
     /// The middle of what is being typed: by its first letter alone, so that it stays where it is as the letters after it
-    /// come, and for good (`CentredTextField`: a letter on show never moves). It is halfway between the lowest and the
-    /// highest of the words that begin so — on the way from a lowercase letter's middle to a capital's, 0.22 for a letter
-    /// as low as the others ("moon", "aller"), a third for a tall one ("hammer", "hill"), a half for a capital
-    /// ("Common", "Hill"); a figure has a capital's, as figures have. (Measured on the headwords of an English and of a
-    /// French dictionary, 126 000: 2 % of the words that begin so are lower and 2 % higher than what it is the middle of.)
-    /// So one word in a hundred stands more than half a point off its own middle, at 13 pt and at 17; a word typed in
-    /// capitals, which its first letter does not tell, 0.6 and 1 pt high. (By a lowercase word's middle where the first
-    /// letter is low, one word in twelve did at 17 pt: "school", "all" and "under" half a point high and more.)
+    /// come, and for good (`CentredTextField`: a letter on show never moves). It is within half a point of where nearly
+    /// every word that begins so has its own — on the way from a lowercase letter's middle to a capital's, half of it for a
+    /// letter as low as the others ("apple", "moon", "school"), 0.65 for a tall one or one with an accent ("hello", "time",
+    /// "été"), 0.8 for a capital ("Paris", "NASA"); a figure has a capital's, as figures have. (On 60 000 headwords of two
+    /// French dictionaries and an English one: at 13 pt three in five are on it and all but one in three hundred within half
+    /// a point; at 17 pt one in thirty is a point off.)
     public static func typedHeight(of text: String, font: NSFont) -> CGFloat {
         if containsCJK(text) { return chineseHeight(font) }
         let low = font.xHeight / 2, high = font.capHeight / 2
-        // (None yet, a bracket or a dash: a lowercase letter follows, more often than not.)
-        guard let first = text.unicodeScalars.first(where: { CharacterSet.alphanumerics.contains($0) }) else { return low + 0.22 * (high - low) }
+        // (No letter yet, a bracket or a dash: a lowercase one follows, more often than not.)
+        guard let first = text.unicodeScalars.first(where: { CharacterSet.alphanumerics.contains($0) }) else { return low + 0.5 * (high - low) }
         if CharacterSet.decimalDigits.contains(first) { return high }
         let tall = extent(of: String(first), font: font).top > (font.xHeight + font.capHeight) / 2
-        let way: CGFloat = !tall ? 0.22 : CharacterSet.uppercaseLetters.contains(first) ? 0.5 : 1.0 / 3
+        let way: CGFloat = !tall ? 0.5 : CharacterSet.uppercaseLetters.contains(first) ? 0.8 : 0.65
         return low + way * (high - low)
     }
 

@@ -22,6 +22,13 @@ public enum Fold {
         return out
     }
 
+    /// A ligature as the two letters it is made of, and nothing else changed — of a word in lower case: "cœur" and
+    /// "coeur" are one word, as a keyboard has the ligature or not. (An accent is another thing: "dès" is not "des".)
+    public static func unligatured(_ s: String) -> String {
+        guard s.contains(where: { $0 == "œ" || $0 == "æ" }) else { return s }
+        return s.replacingOccurrences(of: "œ", with: "oe").replacingOccurrences(of: "æ", with: "ae")
+    }
+
     /// Folded matching key. A leading "*" (Le Robert's aspirated-h marker, "*haut") is ignored.
     public static func key(_ raw: String) -> String {
         let s = raw.count > 1 && raw.hasPrefix("*") ? String(raw.dropFirst()) : raw
@@ -69,7 +76,7 @@ public enum Fold {
     /// Prefix match for typed text: a letter typed with an accent must match exactly, a letter typed
     /// without one matches any accented form ("élev" matches élève and élevé, not elevate).
     public static func typedPrefix(_ word: String, matches query: String) -> Bool {
-        let w = Array(punctuation(word).lowercased()), q = Array(punctuation(query).lowercased())
+        let w = Array(unligatured(punctuation(word).lowercased())), q = Array(unligatured(punctuation(query).lowercased()))
         guard w.count >= q.count else { return false }
         for (a, b) in zip(w, q) where a != b {
             let plainB = String(b).folding(options: .diacriticInsensitive, locale: nil)
